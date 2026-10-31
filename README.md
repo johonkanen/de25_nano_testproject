@@ -16,7 +16,8 @@ its sibling `de25_std_testproject`.
 - **Updates over the network**: GUI, FPGA core and the whole image
   (QSPI image, U-Boot, kernel, DT, rootfs, A/B with fallback) as signed
   RAUC bundles — [docs/network_updates.md](docs/network_updates.md),
-  [docs/plan_rauc.md](docs/plan_rauc.md).
+  [docs/plan_rauc.md](docs/plan_rauc.md), what was done and the board results:
+  [docs/de25_nano_rauc.md](docs/de25_nano_rauc.md).
 - Next: the blinkers as partial bitstreams loaded from Linux —
   [docs/partial_reconfiguration_plan.md](docs/partial_reconfiguration_plan.md).
 
