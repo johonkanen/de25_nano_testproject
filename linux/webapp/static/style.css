@@ -96,6 +96,7 @@ code, .num { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospa
 .card h2 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
 .card.flash { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sub { color: var(--muted); font-size: 13px; margin: 6px 0 0; font-weight: 400; }
+#update-log { white-space: pre-wrap; overflow-wrap: anywhere; }
 .note { color: var(--warn); font-size: 13px; margin: 0 0 8px; }
 .row { display: flex; align-items: center; gap: 10px; }
 .row input[type=range] { flex: 1; min-width: 0; }
