@@ -350,11 +350,11 @@ mcopy -i sdcard.img u-boot.itb Image "${LINUX_DTB}" initramfs.cpio ::
 
 echo
 echo "==================================================================="
-echo "  build_output/ ready: sdcard.img  Image  ${LINUX_DTB}"
-echo "                       u-boot.itb  initramfs.cpio  bl31.bin"
-echo "                       spl/u-boot-spl-dtb.hex"
+echo "  build_output/ ready: Image  ${LINUX_DTB}  u-boot.itb  bl31.bin"
+echo "                       spl/u-boot-spl-dtb.hex  rsu/rsu_client"
+echo "                       (sdcard.img, initramfs.cpio: the old toybox card)"
 echo
-echo "  next: ./linux/make_jic.sh   # SPL + our QSPI_OWNERSHIP-fixed .sof -> de25_nano.jic"
-echo "        write sdcard.img to the SD card, flash the .jic, power-cycle."
-echo "        See linux/README.md for the exact boot commands."
+echo "  next: ./linux/make_jic.sh                 # A/B QSPI image -> de25_nano.jic"
+echo "        ./linux/tools/make_sdcard_image.sh  # A/B card -> sdcard_alpine.img.gz"
+echo "        docs/network_updates.md: program, write the card, power-cycle"
 echo "==================================================================="
