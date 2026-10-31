@@ -1,6 +1,6 @@
 # linux/webapp/ — the DE25-Nano web GUI
 
-A page served by the board itself (`http://192.168.1.222/`): a drawing of
+A page served by the board itself (`http://192.168.20.222/`): a drawing of
 the DE25-Nano with its LEDs, slide switches, push-buttons and fan live (20
 updates a second), the LED blinker picker, the LED register, the fan duty,
 closed-loop control of the die temperature (42 °C by default, with a live
@@ -237,7 +237,7 @@ with the real supervisor under busybox `sh` and `fpga_web.py --sim`.
 | `GET /api/rsu` | remote system update: `slot` (running image), `status` (rsu_client --log: current/failed image, state), `confirm` (rsu-confirm: confirmed / waiting / failed / factory), `images` (P1, P2: priority, build, running), `installed` (P1's bundle), `last_update` |
 
 ```bash
-curl -X POST -d '{"mode":"breathing"}' http://192.168.1.222/api/blinker
+curl -X POST -d '{"mode":"breathing"}' http://192.168.20.222/api/blinker
 ```
 
 ## Develop without the board

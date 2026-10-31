@@ -18,7 +18,7 @@ has no ssh): it
      init re-read it (kill -HUP 1), so the GUI runs now and on every boot,
   5. checks http://<board>/api/version answers.
 
-    python3 linux/tools/install_webapp.py [--serial PORT] [--nano-ip 192.168.1.222]
+    python3 linux/tools/install_webapp.py [--serial PORT] [--nano-ip 192.168.20.222]
 
 --serial defaults to the DE25-Nano's console port by id (push_to_nano.py's
 default_console()).
@@ -107,7 +107,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--serial", default=default_console())
     ap.add_argument("--baud", type=int, default=115200)
-    ap.add_argument("--nano-ip", default="192.168.1.222")
+    ap.add_argument("--nano-ip", default="192.168.20.222")
     ap.add_argument("--port", type=int, default=8080, help="TCP port for the file transfer")
     ap.add_argument("--token-file", default=os.path.expanduser("~/.de25web_token"))
     ap.add_argument("--skip-apk", action="store_true", help="python3 is already there")

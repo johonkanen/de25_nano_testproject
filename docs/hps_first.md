@@ -123,7 +123,7 @@ writing the card from a JTAG-loaded or FPGA-first boot.
 ./write_build_id.sh && quartus_syn ... quartus_asm   # (Build above)
 ./linux/make_jic.sh                                  # core + manifest in linux/build_output
 python3 linux/tools/make_bundle.py core              # a signed RAUC bundle (docs/plan_rauc.md)
-python3 linux/tools/deploy_bundle.py                 # to 192.168.1.222; Linux keeps running
+python3 linux/tools/deploy_bundle.py                 # to 192.168.20.222; Linux keeps running
 ```
 
 `make_jic.sh` writes `de25_nano.core.json` beside the core:

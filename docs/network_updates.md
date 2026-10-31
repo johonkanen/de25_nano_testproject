@@ -70,7 +70,9 @@ Check: `python3 linux/tools/deploy_bundle.py --status` -> `image P1,
 (empty until the first image bundle). On the board `rauc status`: booted
 `rootfs.0`.
 
-All tools default to `--host 192.168.1.222`.
+All tools default to `--host 192.168.20.222`: the board is cabled straight
+to the PC's USB Ethernet adapter (192.168.20.25), no gateway - see
+[../linux/README.md](../linux/README.md#networking).
 
 ## Recipe A - a new GUI release
 
@@ -158,8 +160,8 @@ record is cleared when it is made primary.
 
 ```bash
 python3 linux/tools/deploy_bundle.py --status   # GUI, core, image, P1/P2, the last install
-curl -s http://192.168.1.222/api/bundle          # the last rauc install: rc, log
-curl -s http://192.168.1.222/api/rsu             # images, confirmation, failures
+curl -s http://192.168.20.222/api/bundle          # the last rauc install: rc, log
+curl -s http://192.168.20.222/api/rsu             # images, confirmation, failures
 ```
 
 On the board (console, `/dev/serial/by-id/usb-TERASIC_DE25-Nano_*-if03-port0`, 115200):

@@ -332,11 +332,11 @@ pushd "${OUT}/initramfs_patch" >/dev/null
     cpio -idm --no-absolute-filenames < "${OUT}/initramfs.cpio" >/dev/null 2>&1
     sed -i \
         -e 's/# Setup networking for QEMU (needs \/proc)/# Networking for the real DE25-Nano LAN (see linux\/README.md)/' \
-        -e 's/ifconfig eth0 10\.0\.2\.15/ifconfig eth0 192.168.1.222 netmask 255.255.255.0 up/' \
-        -e '/route add default gw 10\.0\.2\.2/c\  route add default gw 192.168.1.1' \
+        -e 's/ifconfig eth0 10\.0\.2\.15/ifconfig eth0 192.168.20.222 netmask 255.255.255.0 up/' \
+        -e '/route add default gw 10\.0\.2\.2/c\  true  # no gateway: cabled straight to the PC (192.168.20.25)' \
         -e '/timeout 2 sntp -sq 10\.0\.2\.2/d' \
         init
-    grep -q '192.168.1.222' init || { echo "ERROR: /init network patch didn't apply - mkroot's init changed, check by hand"; exit 1; }
+    grep -q '192.168.20.222' init || { echo "ERROR: /init network patch didn't apply - mkroot's init changed, check by hand"; exit 1; }
     find . | cpio -o -H newc -R 0:0 > "${OUT}/initramfs.cpio"
 popd >/dev/null
 rm -rf "${OUT}/initramfs_patch"

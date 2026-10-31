@@ -29,7 +29,9 @@
 # with python3).
 # Env: OUT (linux/build_output), BOOT_MB (256), SLOT_MB (768, each rootfs partition),
 # ROOTFS_MB (512, the rootfs file system - RAUC grows it to the partition),
-# DATA_MB (512 - grow it on the board), BOARD_IP, BOARD_GW,
+# DATA_MB (512 - grow it on the board), BOARD_IP (192.168.20.222),
+# BOARD_GW (none), BOARD_PROBE (192.168.20.25, the PC: the board is cabled
+# straight to it - alpine_rootfs_config.sh),
 # DE25WEB_TOKEN_FILE (the web GUI's update token; default ~/.de25web_token
 # when it exists - deploy_bundle.py's - else a new one), DE25_MAC_FILE (eth0's
 # MAC; default ~/.de25_nano_mac, written on the first build).
@@ -115,7 +117,7 @@ done
 echo ">> rootfs ($(basename "${BASE}")) and data"
 # one fakeroot session: extraction, configuration and mkfs see the same
 # (root) ownership, so the images have root-owned files without real root
-BOARD_IP="${BOARD_IP:-192.168.1.222}" BOARD_GW="${BOARD_GW:-192.168.1.1}" DTB="${DTB}" \
+BOARD_IP="${BOARD_IP:-192.168.20.222}" BOARD_GW="${BOARD_GW-}" BOARD_PROBE="${BOARD_PROBE-192.168.20.25}" DTB="${DTB}" \
 DE25WEB_TOKEN_FILE="${TOKEN_FILE}" BOARD_MAC="${BOARD_MAC}" fakeroot -- bash -euo pipefail -c '
     S=$1 TOP=$2 LOUT=$3 CORE=$4 RAUC_BIN=$5 RAUC_CA=$6
     mkdir -p "$S/root" "$S/data"

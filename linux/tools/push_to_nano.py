@@ -11,7 +11,7 @@ Requires:
 
 Usage:
   python3 push_to_nano.py <local_file> <remote_path> [--run] [--port PORT]
-                           [--serial PORT] [--nano-ip 192.168.1.222]
+                           [--serial PORT] [--nano-ip 192.168.20.222]
 
   --run     chmod +x the remote file and execute it, streaming its output
   --port    TCP port to use for the transfer (default 8080)
@@ -58,7 +58,7 @@ def main():
     ap.add_argument("--run", action="store_true", help="chmod +x and execute after transfer")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--serial", default=default_console())
-    ap.add_argument("--nano-ip", default="192.168.1.222")
+    ap.add_argument("--nano-ip", default="192.168.20.222")
     ap.add_argument("--baud", type=int, default=115200)
     args = ap.parse_args()
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# eth-watchdog [GATEWAY] - bring eth0 back when it stops passing traffic.
+# eth-watchdog [PROBE] - bring eth0 back when it stops passing traffic.
 #
 # Installed as /usr/sbin/eth-watchdog and started (respawned) from inittab
 # by linux/tools/alpine_rootfs_config.sh.
@@ -18,12 +18,20 @@
 # (docs/linux_boot.md, Known gaps). A down/up can land in the stall too
 # (seen once): the next check bounces again.
 #
-# The gateway is the probe: pinged every 5 s for the first two minutes
+# The probe: PROBE, else BOARD_PROBE from /etc/de25/net (the PC, for a
+# board cabled straight to it - no gateway there; 2026-10-31 a gateway probe
+# that never answered bounced eth0 every ~104 s), else the default gateway.
+# Probed with ARP, not ping: Windows' firewall drops pings on its "Public"
+# networks (a direct cable is one) but always answers ARP, and an ARP reply
+# needs both directions of eth0 - what this guards. Every 5 s for the first
+# two minutes
 # after boot, every 30 s after that; three misses in a row bounce eth0 and
 # put back the default route the board had (a link down flushes it).
 # Every bounce is logged to the kernel log (dmesg | grep eth-watchdog).
-GW="${1:-$(ip route | awk '/^default/ {print $3; exit}')}"
-[ -n "$GW" ] || { echo "eth-watchdog: no gateway" > /dev/kmsg; sleep 60; exit 1; }
+BOARD_PROBE=
+[ -r /etc/de25/net ] && . /etc/de25/net
+GW="${1:-${BOARD_PROBE:-$(ip route | awk '/^default/ {print $3; exit}')}}"
+[ -n "$GW" ] || { echo "eth-watchdog: nothing to probe (no BOARD_PROBE, no gateway)" > /dev/kmsg; sleep 60; exit 1; }
 
 log() { echo "eth-watchdog: $*" > /dev/kmsg; }
 
@@ -32,7 +40,7 @@ bounces=0
 start=$(cut -d. -f1 /proc/uptime)
 log "watching eth0 via $GW"
 while true; do
-    if ping -c 1 -W 2 "$GW" > /dev/null 2>&1; then
+    if arping -q -c 1 -w 2 -I eth0 "$GW" > /dev/null 2>&1; then
         [ "$misses" -ge 3 ] || [ "$misses" -eq 0 ] || log "$GW answers again after $misses misses"
         misses=0
     else

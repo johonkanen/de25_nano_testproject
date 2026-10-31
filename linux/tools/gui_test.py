@@ -47,7 +47,7 @@ while "--bundle" in ARGV:
     i = ARGV.index("--bundle")
     BUNDLES.append(os.path.abspath(ARGV[i + 1]))
     del ARGV[i:i + 2]
-URL = ARGV[0] if ARGV else "http://192.168.1.222/"
+URL = ARGV[0] if ARGV else "http://192.168.20.222/"
 PORT = 9224
 MODES = ["off", "counter", "scanner", "breathing", "sparkle", "software"]
 

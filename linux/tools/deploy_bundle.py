@@ -88,7 +88,7 @@ def confirm_release(base, before_release):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--host", default="192.168.1.222")
+    ap.add_argument("--host", default="192.168.20.222")
     ap.add_argument("--port", type=int, default=80)
     ap.add_argument("--token", default=os.environ.get("DE25WEB_TOKEN"))
     ap.add_argument("--token-file", default=os.path.expanduser("~/.de25web_token"))

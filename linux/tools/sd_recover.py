@@ -174,7 +174,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--image", default=os.path.join(BUILD, "sdcard_alpine.img.gz"))
     ap.add_argument("--serial", default=default_console())
-    ap.add_argument("--nano-ip", default="192.168.1.222")
+    ap.add_argument("--nano-ip", default="192.168.20.222")
     ap.add_argument("--netmask", default="255.255.255.0")
     ap.add_argument("--server-ip", help="the TFTP server's address (default: this host's, on the board's subnet)")
     ap.add_argument("--no-server", action="store_true", help="don't start tftp_server.py")

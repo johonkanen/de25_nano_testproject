@@ -9,7 +9,8 @@
 # differs between boards or changes at run time; that lives on the data
 # partition (mmcblk0p6, mounted at /data), behind links:
 #
-#   /etc/de25          -> /data/de25            mac, net (BOARD_IP, BOARD_GW)
+#   /etc/de25          -> /data/de25            mac, net (BOARD_IP, BOARD_GW,
+#                                               BOARD_PROBE)
 #   /opt/de25web       -> /data/de25web         the web GUI: releases, token,
 #                                               control.json, supervisor.sh
 #   /lib/firmware/rsu  -> /data/firmware/rsu    each RSU image's FPGA core
@@ -25,7 +26,12 @@
 # end up owned by root. As the DE25-Standard's (its RAUC A/B layout), less
 # the RTC: the Nano has none.
 #
-# Env: BOARD_IP, BOARD_GW - the board's static address; DTB - the device
+# Env: BOARD_IP (192.168.20.222), BOARD_GW (none) - the board's static
+# address and its gateway; BOARD_PROBE (192.168.20.25) - what eth-watchdog
+# pings (default the gateway). The DE25-Nano is cabled straight to the PC's
+# USB Ethernet adapter, 192.168.20.25/24, no switch, no router, no internet
+# (2026-10-31): no gateway, so the PC is the probe. On a LAN with a router:
+# BOARD_IP=... BOARD_GW=<router> BOARD_PROBE= . DTB - the device
 # tree file name; BOARD_MAC - eth0's MAC (else a new one);
 # DE25WEB_TOKEN_FILE - the web GUI's update token to keep (else a new one).
 set -euo pipefail
@@ -34,8 +40,9 @@ ROOT="${1:?usage: alpine_rootfs_config.sh ROOT_DIR BOOT_DIR DATA_DIR}"
 BOOT="${2:?usage: alpine_rootfs_config.sh ROOT_DIR BOOT_DIR DATA_DIR}"
 DATA="${3:?usage: alpine_rootfs_config.sh ROOT_DIR BOOT_DIR DATA_DIR}"
 TOOLS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BOARD_IP="${BOARD_IP:-192.168.1.222}"
-BOARD_GW="${BOARD_GW:-192.168.1.1}"
+BOARD_IP="${BOARD_IP:-192.168.20.222}"
+BOARD_GW="${BOARD_GW-}"
+BOARD_PROBE="${BOARD_PROBE-192.168.20.25}"
 DTB="${DTB:-socfpga_agilex5_de25_nano.dtb}"
 
 [[ -f "${ROOT}/etc/alpine-release" ]] || { echo "ERROR: ${ROOT} is not an Alpine rootfs"; exit 1; }
@@ -80,15 +87,18 @@ cat > "${ROOT}/etc/rc.local" << 'EOF'
 # (linux/board/rsu-confirm.sh, docs/remote_system_update_plan.md R5)
 [ -x /usr/sbin/rsu-confirm ] && /usr/sbin/rsu-confirm &
 # the board's own settings, on the data partition (alpine_rootfs_config.sh)
-BOARD_IP=192.168.1.222
-BOARD_GW=192.168.1.1
+# (BOARD_GW empty: no gateway - the board is cabled straight to the PC)
+BOARD_IP=192.168.20.222
+BOARD_GW=
 [ -r /etc/de25/net ] && . /etc/de25/net
 ifconfig lo 127.0.0.1
 # one fixed MAC (U-Boot gives eth0 a new random one on every boot)
 [ -s /etc/de25/mac ] && ip link set eth0 address $(cat /etc/de25/mac)
 ifconfig eth0 ${BOARD_IP} netmask 255.255.255.0 up
-route add default gw ${BOARD_GW}
-echo "nameserver ${BOARD_GW}" > /etc/resolv.conf
+if [ -n "${BOARD_GW}" ]; then
+    route add default gw ${BOARD_GW}
+    echo "nameserver ${BOARD_GW}" > /etc/resolv.conf
+fi
 hostname de25-nano
 # No RTC: the clock starts at the epoch until NTP below sets it (RAUC checks
 # the bundle's certificates at its signing time, system.conf, so an install
@@ -96,20 +106,20 @@ hostname de25-nano
 # tell the LAN this address has this MAC (a re-imaged card may bring a
 # new one, and caches keep the old for minutes)
 arping -U -c 2 -I eth0 ${BOARD_IP} > /dev/null 2>&1 &
-# NTP needs the network: in the background, so init goes on and starts
-# eth-watchdog, which bounces an eth0 that passes no traffic after a warm
-# reboot (linux/board/eth-watchdog.sh). This waits for the gateway first
-# (up to 3 min).
-# python3 is in the image (make_rootfs_base.sh); `apk add` stays only for a
-# rootfs without it.
-(
-    i=0
-    while ! ping -c 1 -W 1 ${BOARD_GW} > /dev/null 2>&1 && [ $i -lt 180 ]; do
-        i=$((i + 1)); sleep 1
-    done
-    ntpd -q -n -p pool.ntp.org
-    command -v python3 > /dev/null || apk add python3
-) &
+# NTP needs a way out: only with a gateway, in the background, so init goes
+# on and starts eth-watchdog, which bounces an eth0 that passes no traffic
+# after a warm reboot (linux/board/eth-watchdog.sh). This waits for the
+# gateway first (up to 3 min). Without one (cabled to the PC) the clock stays
+# at 1970 - RAUC does not mind (use-bundle-signing-time).
+if [ -n "${BOARD_GW}" ]; then
+    (
+        i=0
+        while ! ping -c 1 -W 1 ${BOARD_GW} > /dev/null 2>&1 && [ $i -lt 180 ]; do
+            i=$((i + 1)); sleep 1
+        done
+        ntpd -q -n -p pool.ntp.org
+    ) &
+fi
 EOF
 chmod +x "${ROOT}/etc/rc.local"
 
@@ -146,7 +156,7 @@ if [[ -n "${BOARD_MAC:-}" ]]; then
 elif [[ ! -s "${DATA}/de25/mac" ]]; then
     printf '02:de:25:%02x:%02x:%02x\n' $(od -An -tu1 -N3 /dev/urandom) > "${DATA}/de25/mac"
 fi
-printf 'BOARD_IP=%s\nBOARD_GW=%s\n' "${BOARD_IP}" "${BOARD_GW}" > "${DATA}/de25/net"
+printf 'BOARD_IP=%s\nBOARD_GW=%s\nBOARD_PROBE=%s\n' "${BOARD_IP}" "${BOARD_GW}" "${BOARD_PROBE}" > "${DATA}/de25/net"
 
 echo ">> installing the web GUI to /data/de25web (see linux/webapp/README.md)"
 # the same layout linux/tools/install_webapp.py makes on a running board

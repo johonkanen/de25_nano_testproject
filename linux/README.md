@@ -223,6 +223,23 @@ rootfs's.
 
 ### Networking
 
+**The board is cabled straight to the PC** (2026-10-31): no switch, no
+router, no internet. The PC's USB Ethernet adapter (Windows "Ethernet 3",
+ASIX) is 192.168.20.25/24; the board is **192.168.20.222/24, no gateway**
+(`make_sdcard_image.sh` defaults; `BOARD_IP`, `BOARD_GW`, `BOARD_PROBE`
+override them, kept in `/etc/de25/net` on the board). Consequences:
+- `eth-watchdog` probes the PC (`BOARD_PROBE`) with ARP: Windows' firewall
+  drops pings on its "Public" networks, which a direct cable is, but always
+  answers ARP. A gateway probe that never answered bounced eth0 every ~104 s.
+- No NTP: the clock stays at 1970 (there is no RTC either). RAUC checks
+  bundle certificates at their signing time, so updates do not mind.
+- WSL reaches the board through Windows' NAT (HTTP from WSL works), but
+  nothing reaches WSL from the board: TFTP for `sd_recover.py` runs under
+  Windows Python, serving from 192.168.20.25.
+
+The old toybox notes below (192.168.1.x, from when the board was on the
+LAN):
+
 There's no DHCP client in this toybox build, and WSL2's own virtual
 network can't be reached *from* the LAN — so the board uses a static IP,
 and files get pushed *from* the host, not the other way around.
@@ -231,8 +248,7 @@ and files get pushed *from* the host, not the other way around.
 mkroot's stock QEMU-oriented network setup automatically), so it comes up
 with a working IP on every boot with no manual steps:
 ```
-ifconfig eth0 192.168.1.222 netmask 255.255.255.0 up
-route add default gw 192.168.1.1
+ifconfig eth0 192.168.20.222 netmask 255.255.255.0 up
 ```
 If your LAN's subnet differs, edit the two `sed` replacement lines in
 `build_de25_nano_linux.sh`'s toybox section (search for `192.168.1`) before

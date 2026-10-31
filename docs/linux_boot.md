@@ -98,7 +98,7 @@ port (`/dev/serial/by-id/usb-TERASIC_DE25-Nano_*-if03-port0`, 115200). No
 | SD card (768 MB image, rest of the card unused) | |
 |---|---|
 | p1, FAT32, bootable, 128 MB | `u-boot_P1.itb`, `u-boot_FACTORY_IMAGE.itb` (the SPL loads the one of the image running), `u-boot.itb` (SPLs without multiboot), `de25_nano_P1.core.rbf`, `de25_nano_FACTORY_IMAGE.core.rbf` (each image's core; `de25_nano.core.rbf` for U-Boots without `rsu running_slot`), `Image`, the `.dtb`, `extlinux/extlinux.conf` |
-| p2, ext4 | Alpine; `/opt/de25web` (web GUI), static IP `192.168.1.222`; `/lib/firmware/de25_nano.core.rbf` + the reload overlay, `/usr/sbin/fpga-reload` |
+| p2, ext4 | Alpine; `/opt/de25web` (web GUI), static IP `192.168.20.222`; `/lib/firmware/de25_nano.core.rbf` + the reload overlay, `/usr/sbin/fpga-reload` |
 
 ## Build and install
 
