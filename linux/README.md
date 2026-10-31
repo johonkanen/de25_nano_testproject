@@ -36,6 +36,7 @@ the build script).
 | `make_jic.sh` | combines the SPL with `output_files/de25_nano_uart.sof` into a QSPI `.jic` |
 | `tools/make_sdcard_image.sh`, `tools/alpine_rootfs_config.sh`, `tools/make_rootfs_base.sh` | the SD card image, without root: the A/B layout of [docs/plan_rauc.md](../docs/plan_rauc.md) (FAT, a rootfs per QSPI image, `/data`) and `build_output/rootfs.ext4` for image bundles — see [Real rootfs](#real-rootfs-alpine-linux) |
 | `tools/sd_recover.py` | writes the card from U-Boot over TFTP |
+| `tools/nano_link.sh` | the direct Ethernet cable to the board inside WSL: attach the USB adapter, 192.168.20.25 — see [Networking](#networking) |
 | `tools/push_to_nano.py` | pushes/runs a file on the board over the network, driven from the serial console — see [Writing and running your own software](#writing-and-running-your-own-software) |
 | `webapp/` | the board's web GUI (board drawing, LED blinker picker, fan) — see [webapp/README.md](webapp/README.md) |
 | `board/de25web-supervisor.sh` | runs the web GUI on the board, reverts a GUI update that fails its test |
@@ -224,8 +225,9 @@ rootfs's.
 ### Networking
 
 **The board is cabled straight to the PC** (2026-10-31): no switch, no
-router, no internet. The PC's USB Ethernet adapter (Windows "Ethernet 3",
-ASIX) is 192.168.20.25/24; the board is **192.168.20.222/24, no gateway**
+router, no internet. The PC's side is a USB Ethernet adapter (ASIX AX88179,
+USB 0b95:1790), **passed to WSL** with usbipd, at 192.168.20.25/24; the
+board is **192.168.20.222/24, no gateway**
 (`make_sdcard_image.sh` defaults; `BOARD_IP`, `BOARD_GW`, `BOARD_PROBE`
 override them, kept in `/etc/de25/net` on the board). Consequences:
 - `eth-watchdog` probes the PC (`BOARD_PROBE`) with ARP: Windows' firewall
@@ -233,9 +235,15 @@ override them, kept in `/etc/de25/net` on the board). Consequences:
   answers ARP. A gateway probe that never answered bounced eth0 every ~104 s.
 - No NTP: the clock stays at 1970 (there is no RTC either). RAUC checks
   bundle certificates at their signing time, so updates do not mind.
-- WSL reaches the board through Windows' NAT (HTTP from WSL works), but
-  nothing reaches WSL from the board: TFTP for `sd_recover.py` runs under
-  Windows Python, serving from 192.168.20.25.
+- **`linux/tools/nano_link.sh`** after every WSL restart or replug:
+  attaches the adapter (`usbipd bind --busid <id>` once before, as Windows
+  administrator), gives it 192.168.20.25/24, and lets `sd_recover.py`'s
+  TFTP server use port 69 until the next WSL restart. It asks for sudo.
+- With the adapter in WSL, traffic goes both ways with no Windows firewall
+  in between, and `sd_recover.py` serves TFTP from WSL itself. With the
+  adapter left to Windows ("Ethernet 3", same address), WSL still reaches
+  the board through Windows' NAT, the board cannot reach WSL, and
+  `sd_recover.py` falls back to Windows Python for TFTP.
 
 The old toybox notes below (192.168.1.x, from when the board was on the
 LAN):

@@ -9,9 +9,11 @@ linux/make_jic.sh).
 
 What it does, over the board's serial console (the DE25-Nano's USB
 interface 3, found by id):
-  1. starts tftp_server.py serving linux/build_output/ - on Windows Python
-     when run under WSL2 (the board can't reach a server inside WSL's NAT),
-     bound to the Windows address on the board's subnet;
+  1. starts tftp_server.py serving linux/build_output/, bound to this
+     host's address on the board's subnet - here when it has one (also
+     under WSL2 with the USB Ethernet adapter passed in: linux/tools/
+     nano_link.sh), else, under WSL2, on Windows Python bound to the Windows
+     address (the board can't reach a server inside WSL's NAT);
   2. gets to the U-Boot prompt: stops autoboot, or reboots a running Linux,
      or asks you to power-cycle;
   3. in U-Boot: sets ipaddr/serverip, `tftpboot` the image to RAM, checks
@@ -60,19 +62,23 @@ def windows_ipv4s():
     return list(zip(ips, masks))
 
 
+def local_ipv4s():
+    out = subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True).stdout
+    return [(m.group(1), str(ipaddress.ip_network("0.0.0.0/" + m.group(2)).netmask))
+            for m in re.finditer(r"inet ([\d.]+)/(\d+)", out)]
+
+
 def pick_server_ip(nano_ip):
-    """the host address on the board's subnet"""
+    """(the host address on the board's subnet, True if it is this Linux's
+    own - else Windows', under WSL2)"""
     board = ipaddress.ip_address(nano_ip)
-    if in_wsl():
-        candidates = windows_ipv4s()
-    else:
-        out = subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True).stdout
-        candidates = [(m.group(1), str(ipaddress.ip_network("0.0.0.0/" + m.group(2)).netmask))
-                      for m in re.finditer(r"inet ([\d.]+)/(\d+)", out)]
-    for ip, mask in candidates:
-        if board in ipaddress.ip_network(f"{ip}/{mask}", strict=False):
-            return ip
-    sys.exit(f"no host address on {nano_ip}'s subnet (have {candidates}); pass --server-ip")
+    groups = [(local_ipv4s(), True)] + ([(windows_ipv4s(), False)] if in_wsl() else [])
+    for candidates, local in groups:
+        for ip, mask in candidates:
+            if board in ipaddress.ip_network(f"{ip}/{mask}", strict=False):
+                return ip, local
+    have = [c for g, _ in groups for c in g]
+    sys.exit(f"no host address on {nano_ip}'s subnet (have {have}); pass --server-ip")
 
 
 def find_windows_python():
@@ -88,9 +94,9 @@ def find_windows_python():
     sys.exit("no Windows Python found - install it, or run tftp_server.py yourself and pass --no-server")
 
 
-def start_server(root, server_ip, log_path):
+def start_server(root, server_ip, log_path, local):
     script = os.path.join(HERE, "tftp_server.py")
-    if in_wsl():
+    if not local:
         wpy = find_windows_python()
         win = lambda p: subprocess.check_output(["wslpath", "-w", p], text=True).strip()
         cmd = [wpy, win(script), "--root", win(root), "--bind", server_ip, "--lifetime", "3600"]
@@ -100,7 +106,12 @@ def start_server(root, server_ip, log_path):
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     time.sleep(2.0)
     if proc.poll() is not None:
-        sys.exit("tftp server did not start:\n" + open(log_path).read())
+        out = open(log_path).read()
+        if local and "ermission denied" in out:
+            sys.exit("tftp server did not start: port 69 needs root here. Once (as root):\n"
+                     "  sudo sysctl -w net.ipv4.ip_unprivileged_port_start=69\n"
+                     "(or run tftp_server.py with sudo yourself and pass --no-server)\n" + out)
+        sys.exit("tftp server did not start:\n" + out)
     return proc
 
 
@@ -187,16 +198,16 @@ def main():
         sys.exit(f"{image} missing - run linux/tools/make_sdcard_image.sh first")
     data = open(image, "rb").read()
     size, crc = len(data), zlib.crc32(data) & 0xFFFFFFFF
-    server_ip = args.server_ip or pick_server_ip(args.nano_ip)
+    server_ip, local = (args.server_ip, True) if args.server_ip else pick_server_ip(args.nano_ip)
     print(f">> image {os.path.basename(image)}: {size} bytes, crc32 {crc:08x}")
     print(f">> board {args.nano_ip}, TFTP server {server_ip}, console {args.serial}")
 
     server = None
     if not args.no_server:
         log_path = os.path.join(BUILD, "tftp_server.log")
-        server = start_server(os.path.dirname(image), server_ip, log_path)
-        print(f">> tftp server running (log {log_path}); on Windows, allow Python through "
-              "the firewall if asked")
+        server = start_server(os.path.dirname(image), server_ip, log_path, local)
+        print(f">> tftp server running {'here' if local else 'on Windows Python'} (log {log_path})"
+              + ("" if local else "; on Windows, allow Python through the firewall if asked"))
     try:
         ub = UBoot(args.serial)
         ub.to_prompt(args.wait_boot)
