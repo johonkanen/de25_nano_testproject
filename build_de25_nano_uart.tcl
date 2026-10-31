@@ -54,7 +54,7 @@ set_global_assignment -name DEVICE A5EB013BB23BE4SCS
 set_global_assignment -name DEVICE_FILTER_PACKAGE VPBGA
 set_global_assignment -name TOP_LEVEL_ENTITY de25_nano_uart_top
 set_global_assignment -name ORIGINAL_QUARTUS_VERSION 25.1.0
-set_global_assignment -name LAST_QUARTUS_VERSION "26.1.0 Pro Edition"
+set_global_assignment -name LAST_QUARTUS_VERSION "26.3.0 Pro Edition"
 set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
 set_global_assignment -name VHDL_INPUT_VERSION VHDL_2019
 set_global_assignment -name VERILOG_INPUT_VERSION SYSTEMVERILOG_2005

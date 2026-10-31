@@ -53,14 +53,22 @@ The `.tcl` writes `de25_nano_uart.qpf` / `de25_nano_uart.qsf` (both
 git-ignored) and sets every device / pin / config-scheme assignment.
 `quartus_ipgenerate` regenerates the HPS IP output, which is not tracked.
 
-Last clean build, Quartus Prime Pro 26.1.1, 2026-10-16:
+Last clean build, Quartus Prime Pro **26.3.0**, 2026-10-31 (build id
+1793440672; moved from 26.1.1: the HPS IP upgraded with
+`quartus_sh --ip_upgrade -mode required`, every parameter kept, the old
+project database deleted - 26.3 does not open 26.1.1's):
 
 | stage | result |
 |---|---|
 | `quartus_syn` | 0 errors, 0 warnings |
-| `quartus_fit` | 0 errors — 116 pins, 1,180 / 46,800 ALMs (3 %), HSSI HPS 1/1 |
-| `quartus_sta` | timing met on `h2f_user0_clk_src`: setup slack **+15.448 ns**, hold **+0.004 ns**; one unconstrained output, `H2F_CLK_TEST` |
+| `quartus_fit` | 0 errors — 116 pins, 1,170 / 46,800 ALMs (3 %); the pin table is the same as 26.1.1's |
+| `quartus_sta` | timing met on `h2f_user0_clk_src`: setup slack **+15.356 ns** (26.1.1: +15.448), hold met; one unconstrained output, `H2F_CLK_TEST` |
 | `quartus_asm` | 0 errors, 0 warnings → `output_files/de25_nano_uart.sof` |
+
+Use the same Quartus for the build and for `linux/make_jic.sh` (it defaults
+to 26.3): `quartus_pfg` 26.1.1 and 26.3 write different cores from the same
+`.sof`, and the core manifest's periphery hash names both versions, so the
+board refuses a core from other tools than its first stage's.
 
 ## Program
 
