@@ -73,14 +73,18 @@ the SPT read from the QSPI's MTD partitions), keeps its core in `/lib/firmware/r
 with `/lib/firmware/de25_nano.core.rbf` linking there, and writes the card
 copy as `de25_nano_<image>.core.rbf`. `GET /api/fpga` has `slot`. The first
 boot of an image with no core there takes the one U-Boot loaded (card,
-else QSPI `CORE.<image>`), without a manifest - its first install needs
-`--force`.
+else QSPI `CORE.<image>`), without a manifest; a card from
+`make_sdcard_image.sh` has the manifests on `/data`.
+
+A new core comes as a signed RAUC bundle ([docs/plan_rauc.md](../../docs/plan_rauc.md)):
 
 ```bash
-python3 linux/tools/deploy_fpga.py                  # linux/build_output's core, to 192.168.1.222
-python3 linux/tools/deploy_fpga.py --pack-only core.tar.gz   # a bundle for the GUI's "FPGA core" card
-python3 linux/tools/deploy_fpga.py --reload
+python3 linux/tools/make_bundle.py core && python3 linux/tools/deploy_bundle.py
 ```
+
+The post-install handler hands it to `install_core`. **Reload** in the
+page's "FPGA core" card (or `fpga-reload` on the board) loads the installed
+core again.
 
 ## Control loop
 
@@ -134,9 +138,12 @@ python3 linux/tools/deploy_fpga.py --reload
 | `temp_control.py` | the temperature loop: hwmon, PI, `control.sock`, `control.json` |
 | `static/` | `index.html`, `app.js`, `style.css`, `board.svg` (drawn after the user manual's Figure 2-1) |
 | `VERSION` | the GUI's version; releases add the git state (`1.0.0+b2351c3`) |
+| `BOARD` | `de25-nano`: the board refuses a release for another (the DE25-Standard's says `de25-std`) |
 | `../board/de25web-supervisor.sh` | runs the three processes on the board and reverts a bad release - installed once, never part of a release |
 | `../tools/install_webapp.py` | one-time install on a running board, over the serial console |
-| `../tools/deploy_web.py` | an update over HTTP: pack, upload, wait, check, confirm |
+| `../tools/make_bundle.py`, `../tools/deploy_bundle.py` | a signed RAUC bundle (`gui`, `core`, `image`) and its install over HTTP: upload, follow, confirm a GUI release, follow an image's reboot |
+| `../board/rauc/` | the board's RAUC config, post-install handler, boot backend and the image bundle's install hook |
+| `../tools/supervisor_test.py`, `../tools/rauc_handler_test.py`, `../tools/rauc_backend_test.py` | host tests: the supervisor, `/api/bundle` + the handler, the boot backend |
 | `../tools/gui_test.py` | drives the page in headless Chromium: every blinker, an LED click, screenshots |
 
 ## Install (once)
@@ -145,9 +152,9 @@ Needs the [Alpine rootfs](../README.md#real-rootfs-alpine-linux) and a
 bitstream with the blinkers (register 16 bit 0 set; an older bitstream
 still works, the blinker buttons are disabled). Either:
 
-- **a new SD card**: `setup_alpine_rootfs.sh` installs the GUI too; the first
-  boot with network runs `apk add python3`. It prints the update token -
-  put it in `~/.de25web_token` on the host.
+- **a new SD card**: `make_sdcard_image.sh` installs the GUI on `/data`
+  (python3 is in the image). It keeps `~/.de25web_token` as the update
+  token, or makes a new one and says where it is.
 - **a running board**: `python3 linux/tools/install_webapp.py` (serial
   console, found by id as the DE25-Nano's USB interface 3; board online). It installs python3, the first
   release and the supervisor, writes a token (kept on re-runs, copied to
@@ -156,13 +163,15 @@ still works, the blinker buttons are disabled). Either:
 ## Update
 
 ```bash
-python3 linux/tools/deploy_web.py            # pack linux/webapp, upload, check, confirm
+python3 linux/tools/make_bundle.py gui && python3 linux/tools/deploy_bundle.py
 ```
 
-or the page's **GUI release** panel: pick a `.tar.gz` made with
-`deploy_web.py --pack-only out.tar.gz`, enter the token, **Upload**.
+or the page's **Update** card: pick the `.raucb`, enter the token,
+**Install**. `rauc install` checks the signature, dm-verity and
+`compatible=de25-nano`, then its post-install handler gives the release to
+`POST /api/update` on localhost - from there on as below.
 
-What happens on the board (`/opt/de25web`):
+What happens on the board (`/opt/de25web`, a link to `/data/de25web`):
 
 ```
 releases/<version>-<sha8>/   each release (the newest 4 are kept)
@@ -176,14 +185,17 @@ supervisor.log, server.log, access.log, control.log
 
 Sockets and pid files are in `/run/de25web/`.
 
-1. `POST /api/update` checks the SHA-256 and the token, unpacks into
+1. `POST /api/update` (localhost only) checks the SHA-256, the token and
+   `BOARD`, unpacks into
    `releases/`, points `current` at it (`previous` at the old one), writes
    `pending`, and exits.
 2. The supervisor stops the three processes and starts the new release's,
    on test for 120 s.
 3. The release is kept once it is confirmed (`POST /api/update/confirm`):
    the page confirms by itself when it loads and reads the board;
-   `deploy_web.py` confirms after checking the version and the board id.
+   `deploy_bundle.py` confirms after checking the version and the board id;
+   the handler waits for the outcome and `rauc install` fails if the
+   release was reverted.
    The server refuses to confirm (503) unless `fpga_access.py` and
    `temp_control.py` answer.
 4. Otherwise the supervisor reverts to `previous` when the 120 s pass, when
@@ -215,14 +227,14 @@ with the real supervisor under busybox `sh` and `fpga_web.py --sim`.
 | `POST /api/leds` | `{"value": 85}` - LED register 5 (blinker mode software) |
 | `POST /api/fan` | `{"duty": 0..255}` - loop in auto/manual: it becomes manual at this duty (at least 30); loop off: register 9 directly |
 | `GET /api/read?reg=N`, `POST /api/write` | raw register access, as before |
-| `GET /api/version` | release running, previous, on test |
-| `POST /api/update` | body: release `.tar.gz`; headers `X-Sha256`, `X-Token` |
+| `GET /api/version` | release running, previous, on test, `board` |
+| `POST /api/bundle` | body: a signed RAUC bundle `.raucb`; headers `X-Sha256`, `X-Token`. Up to 512 MB, streamed to `/data/upload`. Refused before the body: 403 token, 409 an install running, 501 no rauc. Starts `rauc install` in its own session and answers 202 |
+| `GET /api/bundle` | that install: `running`, `rc`, `log`, `reboot` (an image bundle: the board reboots into the other image after rc 0), `rauc` |
+| `POST /api/update` | localhost only (the post-install handler): release `.tar.gz`; headers `X-Sha256`, `X-Token`; refused unless `BOARD` names this board |
 | `POST /api/update/confirm`, `/api/update/rollback` | |
 | `GET /api/fpga` | the FPGA core: `running_build_id` (register 19), `installed` and `previous` manifests, `last_load` |
-| `POST /api/fpga` | body: core bundle `.tar.gz` (`deploy_fpga.py`); headers `X-Sha256`, `X-Token`, `X-Force: 1` (the board's core has no manifest, or another periphery). 200 loaded, 409 refused before anything was touched, 500 failed to load (`rolled_back` says whether the previous core is back) |
 | `POST /api/fpga/reload` | load the installed core again (`X-Token`) |
-| `GET /api/rsu` | remote system update: `slot` (running image), `status` (rsu_client --log: current/failed image, state), `confirm` (rsu-confirm: confirmed / waiting / failed / factory), `installed` (the bundle in P1), `last_update` |
-| `POST /api/rsu` | body: RSU bundle `.tar.gz` (`make_rsu_bundle.py`); headers `X-Sha256`, `X-Token`, `X-No-Reboot: 1`. Writes slot P1 (image, U-Boot, core; P1 erased first), then reboots into it. 200 written, 409 refused before anything was touched, 500 failed while writing (P1 left unbootable: the factory image boots) |
+| `GET /api/rsu` | remote system update: `slot` (running image), `status` (rsu_client --log: current/failed image, state), `confirm` (rsu-confirm: confirmed / waiting / failed / factory), `images` (P1, P2: priority, build, running), `installed` (P1's bundle), `last_update` |
 
 ```bash
 curl -X POST -d '{"mode":"breathing"}' http://192.168.1.222/api/blinker

@@ -1,124 +1,185 @@
 #!/usr/bin/env bash
 # make_sdcard_image.sh - a complete DE25-Nano SD card as one image file,
-# built without root (fakeroot + mkfs.ext4 -d + mtools, no loop mounts):
+# built without root (fakeroot + mkfs.ext4 -d + mtools, no loop mounts).
+# The A/B layout of docs/plan_rauc.md (as the DE25-Standard's; MBR):
 #
-#   partition 1  FAT32, bootable: u-boot.itb, Image, the board's .dtb,
-#                extlinux/extlinux.conf (U-Boot's distro boot finds it)
-#   partition 2  ext4: Alpine aarch64 minirootfs, configured by
-#                alpine_rootfs_config.sh (init, network, NTP, the web GUI)
+#   p1  FAT32, bootable: each RSU image's U-Boot (u-boot_<slot>.itb) and
+#       FPGA core (de25_nano_<slot>.core.rbf), the fallback kernel, .dtb and
+#       extlinux/extlinux.conf
+#   p2  rootfs of the factory image  \
+#   p3  rootfs.0, booted by P1        > the same rootfs image (rootfs.ext4)
+#   p4  extended:                    /
+#     p5  rootfs.1, booted by P2
+#     p6  data (ext4, /data): the web GUI, RAUC's state and repositories,
+#         each image's core, the MAC and address (alpine_rootfs_config.sh)
 #
-# Output in linux/build_output/: sdcard_alpine.img and sdcard_alpine.img.gz
-# (+ .sha256). Write it from U-Boot over TFTP (linux/tools/sd_recover.py),
+# U-Boot boots the rootfs of the image the SDM started (build_de25_nano_linux.sh:
+# its /boot/Image and .dtb, root=/dev/mmcblk0pN). The rootfs is also written
+# on its own as linux/build_output/rootfs.ext4: an image bundle carries it
+# (make_bundle.py image).
+#
+# Output in linux/build_output/: sdcard_alpine.img, .img.gz and
+# .img.gz.sha256, and rootfs.ext4. Write the card from U-Boot over TFTP (linux/tools/sd_recover.py),
 # or with dd from a card reader:
 #   gunzip -c linux/build_output/sdcard_alpine.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync
 #
-# Needs build_de25_nano_linux.sh's output (u-boot.itb, Image, .dtb).
-# Env: IMG_MB (default 768 - the rootfs can be grown on the board later),
-# BOOT_MB (128), NANO_IP, NANO_GW, ALPINE_VERSION.
+# Needs linux/build_de25_nano_linux.sh (u-boot.itb, Image, .dtb, rsu_client),
+# linux/make_jic.sh (the core), linux/build_rauc.sh and the RAUC keys
+# (linux/tools/rauc_keys.sh), docker (make_rootfs_base.sh: the rootfs base
+# with python3).
+# Env: OUT (linux/build_output), BOOT_MB (256), SLOT_MB (768, each rootfs partition),
+# ROOTFS_MB (512, the rootfs file system - RAUC grows it to the partition),
+# DATA_MB (512 - grow it on the board), BOARD_IP, BOARD_GW,
+# DE25WEB_TOKEN_FILE (the web GUI's update token; default ~/.de25web_token
+# when it exists - deploy_bundle.py's - else a new one), DE25_MAC_FILE (eth0's
+# MAC; default ~/.de25_nano_mac, written on the first build).
 set -euo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="${OUT:-${HERE}/build_output}"
-IMG_MB="${IMG_MB:-768}"
-BOOT_MB="${BOOT_MB:-128}"            # FAT32 with 512-byte clusters needs >= 33 MB
-ALPINE_VERSION="${ALPINE_VERSION:-3.24.1}"
-ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/alpine-minirootfs-${ALPINE_VERSION}-aarch64.tar.gz"
-TARBALL="${OUT}/alpine-minirootfs-${ALPINE_VERSION}-aarch64.tar.gz"
+TOP="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+OUT="${OUT:-${TOP}/linux/build_output}"
+LOUT="${OUT}"
+IMAGES="${OUT}"
+BOOT_MB="${BOOT_MB:-256}"            # FAT32 with 512-byte clusters needs >= 33 MB
+SLOT_MB="${SLOT_MB:-768}"
+ROOTFS_MB="${ROOTFS_MB:-512}"
+DATA_MB="${DATA_MB:-512}"
 DTB="socfpga_agilex5_de25_nano.dtb"
-IMG="${OUT}/sdcard_alpine.img"
-STAGE="${OUT}/sdimage"
+CORE="${IMAGES}/de25_nano.core.rbf"
+IMG="${IMAGES}/sdcard_alpine.img"
+ROOTFS_IMG="${IMAGES}/rootfs.ext4"
+TOKEN_FILE="${DE25WEB_TOKEN_FILE:-${HOME}/.de25web_token}"
+[[ -s "${TOKEN_FILE}" ]] || TOKEN_FILE=""
+RAUC_BIN="${OUT}/rauc/rauc-aarch64"
+RAUC_CA="${RAUC_KEYS:-${HOME}/.de25_rauc_keys}/ca.cert.pem"
+# the board's eth0 MAC, kept across re-imaged cards like the token (a new
+# one each image left the LAN's ARP caches pointing at the old card)
+MAC_FILE="${DE25_MAC_FILE:-${HOME}/.de25_nano_mac}"
+BOARD_MAC="$(cat "${MAC_FILE}" 2>/dev/null || true)"
+STAGE="${IMAGES}/sdimage"
+SLOTS="FACTORY_IMAGE P1 P2"          # the RSU images (make_jic.sh)
 
-for f in u-boot.itb Image "${DTB}"; do
-    [[ -f "${OUT}/${f}" ]] || { echo "ERROR: ${OUT}/${f} missing - run build_de25_nano_linux.sh first"; exit 1; }
+for f in u-boot.itb Image "${DTB}" rsu/rsu_client rsu/librsu.rc; do
+    [[ -f "${LOUT}/${f}" ]] || { echo "ERROR: ${LOUT}/${f} missing - linux/build_de25_nano_linux.sh first"; exit 1; }
 done
-for t in fakeroot mkfs.ext4 sfdisk mformat mcopy mmd gzip dtc; do
+[[ -f "${CORE}" && -f "${CORE%.rbf}.json" ]] || { echo "ERROR: ${CORE} (+ .json) missing - linux/make_jic.sh first"; exit 1; }
+[[ -x "${RAUC_BIN}" ]] || { echo "ERROR: ${RAUC_BIN} missing - linux/build_rauc.sh"; exit 1; }
+[[ -f "${RAUC_CA}" ]] || { echo "ERROR: ${RAUC_CA} missing - linux/tools/rauc_keys.sh"; exit 1; }
+for t in fakeroot mkfs.ext4 sfdisk mformat mcopy mmd mdir gzip dtc; do
     command -v "${t}" >/dev/null || { echo "ERROR: ${t} not found"; exit 1; }
 done
-[[ -f "${TARBALL}" ]] || { echo ">> fetching Alpine ${ALPINE_VERSION} minirootfs"; wget -q -O "${TARBALL}" "${ALPINE_URL}"; }
+(( ROOTFS_MB <= SLOT_MB )) || { echo "ERROR: ROOTFS_MB ${ROOTFS_MB} > SLOT_MB ${SLOT_MB}"; exit 1; }
+mkdir -p "${IMAGES}"
+BASE="$(BUILD_DIR="${OUT}" "${TOP}/linux/tools/make_rootfs_base.sh")"
 
-# layout, in 512-byte sectors: 1 MiB gap, the FAT partition, ext4 to the end
-P1_START=2048
-P1_SECTORS=$(( BOOT_MB * 2048 ))
-P2_START=$(( P1_START + P1_SECTORS ))
-P2_SECTORS=$(( IMG_MB * 2048 - P2_START ))
+# layout, in 512-byte sectors (1 MiB = 2048): a 1 MiB gap before p1, and
+# before each logical partition (its EBR)
+MB=2048
+P1_START=${MB};                        P1_SIZE=$(( BOOT_MB * MB ))
+P2_START=$(( P1_START + P1_SIZE ));    SLOT=$(( SLOT_MB * MB ))
+P3_START=$(( P2_START + SLOT ))
+P4_START=$(( P3_START + SLOT ))
+P5_START=$(( P4_START + MB ))
+P6_START=$(( P5_START + SLOT + MB ));  P6_SIZE=$(( DATA_MB * MB ))
+P4_SIZE=$(( P6_START + P6_SIZE - P4_START ))
+IMG_SECTORS=$(( P4_START + P4_SIZE ))
+FAT="${IMG}@@$(( P1_START * 512 ))"
 
-echo ">> ${IMG} (${IMG_MB} MB): boot ${BOOT_MB} MB FAT32 + root $(( P2_SECTORS / 2048 )) MB ext4"
-rm -f "${IMG}" "${IMG}.gz"
-truncate -s "${IMG_MB}M" "${IMG}"
+echo ">> ${IMG} ($(( IMG_SECTORS / MB )) MB): FAT ${BOOT_MB} MB, 3 rootfs slots of ${SLOT_MB} MB, data ${DATA_MB} MB"
+rm -f "${IMG}" "${IMG}.gz" "${IMG}.gz.sha256" "${ROOTFS_IMG}"
+truncate -s $(( IMG_SECTORS * 512 )) "${IMG}"
 sfdisk --quiet "${IMG}" << EOF
 label: dos
-start=${P1_START}, size=${P1_SECTORS}, type=c, bootable
-start=${P2_START}, size=${P2_SECTORS}, type=83
+start=${P1_START}, size=${P1_SIZE}, type=c, bootable
+start=${P2_START}, size=${SLOT}, type=83
+start=${P3_START}, size=${SLOT}, type=83
+start=${P4_START}, size=${P4_SIZE}, type=5
+start=${P5_START}, size=${SLOT}, type=83
+start=${P6_START}, size=${P6_SIZE}, type=83
 EOF
 
 echo ">> boot partition"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}/boot"
-mformat -i "${IMG}@@$(( P1_START * 512 ))" -F -c 1 -T "${P1_SECTORS}" -h 64 -s 32 -v NANOBOOT ::
-mcopy -i "${IMG}@@$(( P1_START * 512 ))" "${OUT}/u-boot.itb" "${OUT}/Image" "${OUT}/${DTB}" ::
-# the SPL's RSU multiboot (build_de25_nano_linux.sh) loads the U-Boot of the
-# image the SDM booted: u-boot_<slot>.itb; u-boot.itb stays for SPLs without
-for slot in P1 FACTORY_IMAGE; do
-    mcopy -i "${IMG}@@$(( P1_START * 512 ))" "${OUT}/u-boot.itb" "::u-boot_${slot}.itb"
+mformat -i "${FAT}" -F -c 1 -T "${P1_SIZE}" -h 64 -s 32 -v NANOBOOT ::
+# the fallback kernel (extlinux.conf) and u-boot.itb for SPLs without RSU
+mcopy -i "${FAT}" "${LOUT}/u-boot.itb" "${LOUT}/Image" "${LOUT}/${DTB}" "${CORE}" ::
+# the SPL's RSU multiboot loads the U-Boot of the image the SDM booted
+# (u-boot_<slot>.itb), U-Boot's preboot that image's core
+# (de25_nano_<slot>.core.rbf). P2 is empty until an image update writes it
+# and its files; until then it gets this build's, which never boot.
+for slot in ${SLOTS}; do
+    mcopy -i "${FAT}" "${LOUT}/u-boot.itb" "::u-boot_${slot}.itb"
+    mcopy -i "${FAT}" "${CORE}" "::de25_nano_${slot}.core.rbf"
 done
-# an HPS-first build's FPGA core (make_jic.sh): U-Boot's preboot loads it
-# from here before anything touches the fabric
-if [[ -f "${OUT}/de25_nano.core.rbf" ]]; then
-    mcopy -i "${IMG}@@$(( P1_START * 512 ))" "${OUT}/de25_nano.core.rbf" ::
-    # a core per RSU image (R3b): U-Boot's preboot loads de25_nano_<image>.core.rbf
-    for slot in P1 FACTORY_IMAGE; do
-        mcopy -i "${IMG}@@$(( P1_START * 512 ))" "${OUT}/de25_nano.core.rbf" "::de25_nano_${slot}.core.rbf"
-    done
-    echo "   + de25_nano.core.rbf, de25_nano_P1/FACTORY_IMAGE.core.rbf (HPS-first FPGA core)"
-fi
 
-echo ">> root partition (Alpine ${ALPINE_VERSION})"
+echo ">> rootfs ($(basename "${BASE}")) and data"
 # one fakeroot session: extraction, configuration and mkfs see the same
-# (root) ownership, so the image has root-owned files without real root
-NANO_IP="${NANO_IP:-192.168.1.222}" NANO_GW="${NANO_GW:-192.168.1.1}" \
-fakeroot -- bash -euo pipefail -c '
-    mkdir -p "$1/root"
-    tar xzf "$2" -C "$1/root" --numeric-owner
-    "$3/tools/alpine_rootfs_config.sh" "$1/root" "$1/boot"
-    # HPS-first images: the core and the reload tool, for fpga-reload
-    # (docs/hps_first.md)
-    if [ -f "$7/de25_nano.core.rbf" ]; then
-        install -D -m 644 "$7/de25_nano.core.rbf" "$1/root/lib/firmware/de25_nano.core.rbf"
-        dtc -q -@ -I dts -O dtb -o "$1/root/lib/firmware/de25_nano_core_reload.dtbo" \
-            "$3/tools/fpga_reload/core_reload.dts"
-        install -D -m 755 "$3/tools/fpga_reload/fpga-reload" "$1/root/usr/sbin/fpga-reload"
-        echo "   + /lib/firmware/de25_nano.core.rbf, de25_nano_core_reload.dtbo, /usr/sbin/fpga-reload"
-        # its manifest (make_jic.sh): what a core sent over the network must match
-        if [ -f "$7/de25_nano.core.json" ]; then
-            install -D -m 644 "$7/de25_nano.core.json" "$1/root/lib/firmware/de25_nano.core.json"
-            echo "   + /lib/firmware/de25_nano.core.json"
-        fi
-    fi
-    # RSU userspace (build_de25_nano_linux.sh): rsu_client, static, and its config
-    if [ -x "$7/rsu/rsu_client" ]; then
-        install -D -m 755 "$7/rsu/rsu_client" "$1/root/usr/bin/rsu_client"
-        install -D -m 644 "$7/rsu/librsu.rc" "$1/root/etc/librsu.rc"
-        echo "   + /usr/bin/rsu_client, /etc/librsu.rc"
-    fi
-    mkfs.ext4 -q -F -L nano-root -E offset=$(( $4 * 512 )) -d "$1/root" "$5" "$(( $6 / 2 ))k"
-' _ "${STAGE}" "${TARBALL}" "${HERE}" "${P2_START}" "${IMG}" "${P2_SECTORS}" "${OUT}"
+# (root) ownership, so the images have root-owned files without real root
+BOARD_IP="${BOARD_IP:-192.168.1.222}" BOARD_GW="${BOARD_GW:-192.168.1.1}" DTB="${DTB}" \
+DE25WEB_TOKEN_FILE="${TOKEN_FILE}" BOARD_MAC="${BOARD_MAC}" fakeroot -- bash -euo pipefail -c '
+    S=$1 TOP=$2 LOUT=$3 CORE=$4 RAUC_BIN=$5 RAUC_CA=$6
+    mkdir -p "$S/root" "$S/data"
+    tar xzf "$7" -C "$S/root" --numeric-owner
+    "$TOP/linux/tools/alpine_rootfs_config.sh" "$S/root" "$S/boot" "$S/data"
+    # the kernel and DT U-Boot boots this rootfs with
+    install -D -m 644 "$LOUT/Image" "$S/root/boot/Image"
+    install -D -m 644 "$LOUT/'"${DTB}"'" "$S/root/boot/'"${DTB}"'"
+    # the FPGA core reload (overlay + tool); each image'"'"'s core is on /data
+    dtc -q -@ -I dts -O dtb -o "$S/root/lib/firmware/de25_nano_core_reload.dtbo" \
+        "$TOP/linux/tools/fpga_reload/core_reload.dts"
+    install -D -m 755 "$TOP/linux/tools/fpga_reload/fpga-reload" "$S/root/usr/sbin/fpga-reload"
+    for slot in FACTORY_IMAGE P1; do
+        install -D -m 644 "$CORE" "$S/data/firmware/rsu/$slot/de25_nano.core.rbf"
+        install -m 644 "${CORE%.rbf}.json" "$S/data/firmware/rsu/$slot/de25_nano.core.json"
+    done
+    # RSU userspace: rsu_client (static) and its config
+    install -D -m 755 "$LOUT/rsu/rsu_client" "$S/root/usr/bin/rsu_client"
+    install -D -m 644 "$LOUT/rsu/librsu.rc" "$S/root/etc/librsu.rc"
+    # RAUC: the install-only binary, its config, the CA, the handlers
+    install -D -m 755 "$RAUC_BIN" "$S/root/usr/bin/rauc"
+    install -D -m 644 "$TOP/linux/board/rauc/system.conf" "$S/root/etc/rauc/system.conf"
+    install -D -m 644 "$RAUC_CA" "$S/root/etc/rauc/keyring.pem"
+    for h in post-install bootloader; do
+        install -D -m 755 "$TOP/linux/board/rauc/$h" "$S/root/usr/lib/rauc/$h"
+    done
+    echo "   + /boot/Image + .dtb, rsu_client, rauc + system.conf, keyring.pem, handlers"
+    mkfs.ext4 -q -F -L nano-root -d "$S/root" "$8" '"${ROOTFS_MB}"'M
+    mkfs.ext4 -q -F -L nano-data -E offset=$(( $9 * 512 )) -d "$S/data" "${10}" "$(( ${11} / 2 ))k"
+' _ "${STAGE}" "${TOP}" "${LOUT}" "${CORE}" "${RAUC_BIN}" "${RAUC_CA}" "${BASE}" \
+    "${ROOTFS_IMG}" "${P6_START}" "${IMG}" "${P6_SIZE}"
 
-mmd   -i "${IMG}@@$(( P1_START * 512 ))" ::extlinux
-mcopy -i "${IMG}@@$(( P1_START * 512 ))" "${STAGE}/boot/extlinux/extlinux.conf" ::extlinux/
+# the same rootfs into all three slots
+for start in ${P2_START} ${P3_START} ${P5_START}; do
+    dd if="${ROOTFS_IMG}" of="${IMG}" bs=1M seek=$(( start / MB )) conv=notrunc,sparse status=none
+done
 
-TOKEN="$(cat "${STAGE}/root/opt/de25web/token")"
-( umask 077; echo "${TOKEN}" > "${OUT}/de25web_token" )
+mmd   -i "${FAT}" ::extlinux
+mcopy -i "${FAT}" "${STAGE}/boot/extlinux/extlinux.conf" ::extlinux/
+# No saved U-Boot environment on the card: U-Boot keeps it in the FAT
+# (CONFIG_ENV_IS_IN_FAT), and a saved bootcmd would replace the built-in one
+# that boots each image's own rootfs - the A/B updates would break silently
+if mdir -i "${FAT}" -b :: | grep -qi '/uboot\.env$'; then
+    echo "ERROR: uboot.env on the FAT partition - it would override U-Boot's boot command"; exit 1
+fi
+MAC="$(cat "${STAGE}/data/de25/mac")"
+[[ -s "${MAC_FILE}" ]] || echo "${MAC}" > "${MAC_FILE}"
+( umask 077; cat "${STAGE}/data/de25web/token" > "${IMAGES}/de25web_token" )
 rm -rf "${STAGE}"
 
 echo ">> compressing"
 gzip -k -9 "${IMG}"
-( cd "${OUT}" && sha256sum "$(basename "${IMG}.gz")" > "$(basename "${IMG}.gz").sha256" )
+( cd "${IMAGES}" && sha256sum "$(basename "${IMG}.gz")" > "$(basename "${IMG}.gz").sha256" )
 
 echo
 echo "==================================================================="
-echo "  ${IMG}.gz  ($(du -h "${IMG}.gz" | cut -f1))"
-echo "  web GUI update token: ${OUT}/de25web_token - copy it to"
-echo "  ~/.de25web_token for deploy_web.py once this card is in use"
+echo "  ${IMG}.gz  ($(du -h "${IMG}.gz" | cut -f1)), eth0 MAC ${MAC}"
+echo "  ${ROOTFS_IMG}  (${ROOTFS_MB} MB, for image bundles)"
+if [[ -n "${TOKEN_FILE}" ]]; then
+    echo "  web GUI update token: kept from ${TOKEN_FILE}"
+else
+    echo "  web GUI update token: new, in ${IMAGES}/de25web_token - copy it to"
+    echo "  ~/.de25web_token for deploy_bundle.py once this card is in use"
+fi
 echo
 echo "  write it: python3 linux/tools/sd_recover.py   (U-Boot + TFTP)"
 echo "        or: gunzip -c ${IMG}.gz | sudo dd of=/dev/sdX bs=4M conv=fsync"

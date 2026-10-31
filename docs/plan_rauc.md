@@ -1,0 +1,103 @@
+# Plan: RAUC for the network updates
+
+Move the DE25-Nano's network updates (GUI release, FPGA core, whole QSPI
+image) onto signed [RAUC](https://rauc.io) bundles, and add the update the
+board could not do: kernel, device tree and root filesystem over the
+network. This ports the DE25-Standard's design, which is done and tested on
+its board: `~/dev/de25_std_testproject/docs/plan_rauc.md` (the reasons, the
+RAUC source findings, its board results) and
+`~/dev/de25_std_testproject/docs/agilex5_network_update.md` (the how-to).
+The DE25-Standard's RSU part was ported from here in the first place
+(docs/remote_system_update_plan.md R0-R7), so the code is close.
+
+Started 2026-10-31. The recipes: [network_updates.md](network_updates.md).
+
+## Target layout (as the DE25-Standard)
+
+| layer | RAUC object | installed by | reboot | rollback |
+|---|---|---|---|---|
+| GUI release | artifact repository `gui` (type `trees`) | post-install handler -> localhost `POST /api/update` -> the supervisor's test/confirm | no | the supervisor reverts to `previous` |
+| FPGA core | artifact repository `core` (type `trees`) | post-install handler -> `fpga_access.py install_core` | no, ~2 s pause | `.prev` loaded back |
+| whole image (QSPI image + its U-Boot + its core) and its rootfs | slot groups `P1` (`rootfs.0` + `qspi.0`) and `P2` (`rootfs.1` + `qspi.1`): A/B | `rauc install` into the group not running; `qspi.N` by the bundle's install hook (`fpga_access.py install_rsu`); `bootloader=custom` backend on `rsu_client` | yes | the SDM + watchdog fall back to the other application image, and below both to the factory image |
+| factory image + its rootfs | `recovery.0`, read-only | JTAG / SD card, on purpose | | |
+
+QSPI (16 MB MT25QU128, same as the Standard): the R1-R3b layout plus
+`P2` 0x700000, `SSBL.P2` 0x800000, `CORE.P2` 0xE20000-0xF2FFFF, empty in
+the `.jic`; nothing else moves (`make_jic.sh`, `AB=1`).
+
+SD card (MBR): `p1` FAT 256 MB, `p2` factory rootfs, `p3` `rootfs.0` (P1),
+`p4` extended: `p5` `rootfs.1` (P2), `p6` data (`/data`: GUI, token, MAC,
+address, each image's core, RAUC's state and repositories). Slots 768 MB,
+one 512 MB `rootfs.ext4` for all of them (RAUC grows it, `resize=true`).
+U-Boot boots the running image's rootfs: `rsu running_slot` ->
+`mmc 0:2/3/5`, `/boot/Image` + DT from there, `root=/dev/mmcblk0pN`; the
+FAT's `extlinux.conf` is the fallback.
+
+## What differs from the DE25-Standard
+
+| | DE25-Standard | DE25-Nano |
+|---|---|---|
+| `compatible`, `BOARD`, manifests' `board` | `de25-std` | `de25-nano` |
+| clock at boot | RTC (PCF85263A) | **no RTC**: 1970 until NTP. RAUC checks the certificates at the bundle's signing time (`use-bundle-signing-time=true` in `system.conf`), else every bundle would be "not yet valid" until NTP answers |
+| board variant register 18 | `"STD\0"`, checked with the board id | none; `id_ok` is the board id alone |
+| build outputs | `build/` (`build.sh`) | `linux/build_output/` (each script on its own) |
+| address, token, MAC files | .223, `~/.de25web_token_std`, `~/.de25_std_mac` | .222, `~/.de25web_token`, `~/.de25_nano_mac` (new: the Nano's MAC was random per boot until now) |
+| RAUC keys | `~/.de25_rauc_keys` | the same CA and signing key: `compatible` keeps the boards apart |
+| QSPI reference clock | 400 MHz | 500 MHz (already in the DT) |
+
+Retired with the port (as on the Standard): `POST /api/fpga`,
+`POST /api/rsu`, `POST /api/update` from the network (it answers on
+localhost only, for the handler), `deploy_web.py`, `deploy_fpga.py`,
+`deploy_rsu.py` (their packing code is in `payloads.py`, the early-answer
+request in `board_http.py`, `deploy_rsu.py --status` is
+`deploy_bundle.py --status`), and `setup_alpine_rootfs.sh` (the card-in-a-
+reader path of the old two-partition card; the card image is
+`make_sdcard_image.sh`'s now). The page's three upload forms are one Update
+card for `.raucb` files. GUI 1.7.0.
+
+## Steps
+
+1. **Code** (ported from the DE25-Standard, tested on the host):
+   `linux/build_rauc.sh`, `linux/board/rauc/` (system.conf, post-install,
+   bootloader, image-hook), `rauc_keys.sh`, `make_bundle.py`,
+   `deploy_bundle.py`, `payloads.py`, `board_http.py`,
+   `make_rootfs_base.sh`, the A/B `make_sdcard_image.sh` and
+   `alpine_rootfs_config.sh`, the kernel options (`BLK_DEV_DM`,
+   `DM_VERITY`, `CRYPTO_SHA256`) and U-Boot's per-image rootfs boot in
+   `build_de25_nano_linux.sh`, `make_jic.sh` P2 + `board` in the core
+   manifest, `make_rsu_bundle.py` `board`, `fpga_web.py` (`/api/bundle`,
+   fsync'd releases, `BOARD`), `fpga_access.py` (`install_rsu` per slot,
+   `images` in `rsu`, board checks), `rsu-confirm` (`rauc status
+   mark-good`), the supervisor (empty-files revert), the page, the tests
+   (`supervisor_test.py`, `rauc_handler_test.py`, `rauc_backend_test.py`).
+2. **Builds** (each asked for first - the PC runs out of memory):
+   `build_de25_nano_linux.sh` (kernel + U-Boot), `build_rauc.sh`,
+   `make_jic.sh` (the A/B `.jic`; the
+   current `.sof` is fine - no FPGA change is needed),
+   `make_sdcard_image.sh` (docker for the rootfs base).
+3. **On the board** (needs someone at the power switch): the `.jic` over
+   JTAG, power cycle, the card with `sd_recover.py`, power cycle; then the
+   DE25-Standard's tests:
+   - cold boot: `u-boot_P1.itb`, `core de25_nano_P1.core.rbf from SD`,
+     `rootfs mmc 0:3`, `root=/dev/mmcblk0p3`, rsu-confirm confirmed;
+     `rauc status`: booted `rootfs.0`, P2 bad (empty);
+   - GUI and core bundles; another CA, a flipped payload byte, a
+     `compatible=de25-std` bundle, an unconfirmed GUI release: refused or
+     rolled back, nothing changes;
+   - an image bundle into P2, then into P1: reboot, confirmed;
+   - `kill -KILL` rsu-confirm on a new P2: watchdog, the SDM loads P1;
+   - a power cut during the rootfs write of an image install: the other
+     image boots, the interrupted one is disabled;
+   - an install right after a cold boot, before NTP (the no-RTC case).
+
+## Status
+
+| step | state |
+|---|---|
+| 1 code | done 2026-10-31, on the host: `rauc_backend_test.py` all pass, `supervisor_test.py` 9/9 (`wrong_board` sends a `de25-std` release), `rauc_handler_test.py` 7/7 (GUI confirmed and repeated, GUI unconfirmed -> reverted, refusals 403/400/409/501 and the old uploads, core refused/loaded/repeated, `deploy_bundle.py` end to end + a foreign CA refused, image marker, unknown repository), rerun with this repo's own RAUC build: all pass. `gui_test.py` against `--sim`: all but "core card: running build" (the sim's register 19 is 0; the last commit fails it the same way); `gui_test.py --bundle` ported (board only: the sim has no rauc). The `saveenv` advice in linux/README.md replaced by a warning, and `make_sdcard_image.sh` stops if a `uboot.env` is on the FAT (U-Boot's environment is in the FAT, and a saved `bootcmd` would override the per-image rootfs boot) |
+| 2 builds | `build_rauc.sh` done 2026-10-31: RAUC 1.15.2 static, the board binary byte-identical to the DE25-Standard's (8.7 MB, runs under qemu); kernel/U-Boot, `.jic` and card not started |
+| 3 board | not started |
+
+`linux/build_output/de25_nano.core.json` got the `board` field by hand for
+the host tests (what `make_jic.sh` writes now); the core and its hashes are
+unchanged.

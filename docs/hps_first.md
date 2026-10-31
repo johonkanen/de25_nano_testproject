@@ -122,7 +122,8 @@ writing the card from a JTAG-loaded or FPGA-first boot.
 ```bash
 ./write_build_id.sh && quartus_syn ... quartus_asm   # (Build above)
 ./linux/make_jic.sh                                  # core + manifest in linux/build_output
-python3 linux/tools/deploy_fpga.py                   # to 192.168.1.222; Linux keeps running
+python3 linux/tools/make_bundle.py core              # a signed RAUC bundle (docs/plan_rauc.md)
+python3 linux/tools/deploy_bundle.py                 # to 192.168.1.222; Linux keeps running
 ```
 
 `make_jic.sh` writes `de25_nano.core.json` beside the core:
@@ -134,15 +135,17 @@ python3 linux/tools/deploy_fpga.py                   # to 192.168.1.222; Linux k
 | `periphery_sha256` | what the first stage in QSPI fixes: the fitter's pin table (`.pin`: every pin's location, direction, I/O standard, the HPS's too; it names the Quartus version and the device) and the HPS and EMIF `.ip` files |
 | `git`, `built` | for people |
 
-`deploy_fpga.py` uploads core + manifest (`POST /api/fpga`, X-Token); the
-web GUI's "FPGA core" card does the same with a bundle from
-`deploy_fpga.py --pack-only`. On the board `fpga_access.py` (the one
-process that touches LWH2F):
+`deploy_bundle.py` uploads the bundle (`POST /api/bundle`, X-Token), or the
+web GUI's "Update" card does; `rauc install` checks the signature and
+hands core + manifest to `fpga_access.py` (the one process that touches
+LWH2F; before RAUC, `deploy_fpga.py` posted them to `/api/fpga`), which:
 
 1. refuses a bundle whose core doesn't match its manifest (size, SHA-256:
    truncated, corrupt) or whose periphery hash differs from the installed
    core's (`/lib/firmware/de25_nano.core.json`) - such a core needs a new
-   `.jic`. A board whose core has no manifest yet needs `--force` once;
+   `.jic` (an image bundle), or that names another board. A board whose
+   core has no manifest yet refuses every core (a card from
+   `make_sdcard_image.sh` has them);
 2. keeps the running core as `de25_nano.core.rbf.prev` (and its manifest);
 3. loads the new one (below), checks the board id and that register 19
    shows the manifest's build id;

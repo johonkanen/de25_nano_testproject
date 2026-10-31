@@ -19,7 +19,8 @@ The bundle (.tar.gz):
                          loads it, fpga_access.py reloads it)
     de25_nano.core.json  the core's manifest (make_jic.sh)
 
-rsu.json: format, kind "de25_nano_rsu", build_id and periphery_sha256 (from
+rsu.json: format, kind "de25_nano_rsu", board "de25-nano" (the board refuses
+a bundle for another one), build_id and periphery_sha256 (from
 the core's manifest - all three files come from one build), git, built, and
 per file its size and SHA-256. The core is only valid on the phase 1 it was
 built with, so a bundle is all or nothing.
@@ -38,6 +39,7 @@ import tarfile
 
 OUT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build_output"))
 KIND = "de25_nano_rsu"
+BOARD = "de25-nano"
 # member name -> default input under build_output (make_jic.sh, build_de25_nano_linux.sh)
 FILES = {
     "app.rpd": "de25_nano_app.rpd",
@@ -57,10 +59,13 @@ def pack(inputs):
     core_manifest = json.loads(data["de25_nano.core.json"])
     if core_manifest.get("core_sha256") != sha256(data["de25_nano.core.rbf"]):
         sys.exit("de25_nano.core.rbf does not match de25_nano.core.json - rerun make_jic.sh")
+    if core_manifest.get("board") != BOARD:
+        sys.exit(f"the core is for {core_manifest.get('board')!r}, not {BOARD!r} - rerun make_jic.sh")
     build_id = int(core_manifest["build_id"])
     manifest = {
         "format": 1,
         "kind": KIND,
+        "board": BOARD,
         "build_id": build_id,
         "periphery_sha256": core_manifest["periphery_sha256"],
         "git": core_manifest.get("git", ""),
@@ -90,8 +95,8 @@ def check(blob):
     if MANIFEST not in members:
         sys.exit("not an RSU bundle: no " + MANIFEST)
     manifest = json.loads(members[MANIFEST])
-    if manifest.get("kind") != KIND:
-        sys.exit(f"not a {KIND} bundle: {manifest.get('kind')!r}")
+    if manifest.get("kind") != KIND or manifest.get("board") != BOARD:
+        sys.exit(f"not a {KIND} bundle for {BOARD}: {manifest.get('kind')!r}, {manifest.get('board')!r}")
     for name, want in manifest["files"].items():
         got = members.get(name)
         if got is None or len(got) != want["size"] or sha256(got) != want["sha256"]:

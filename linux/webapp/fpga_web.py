@@ -24,7 +24,7 @@ Usage:
 
 Layout on the board (installed by linux/tools/install_webapp.py; see
 linux/webapp/README.md):
-    /opt/de25web/releases/<name>/   one GUI release (the three .py, static/, VERSION)
+    /opt/de25web/releases/<name>/   one GUI release (the three .py, static/, VERSION, BOARD)
     /opt/de25web/current            -> the release running
     /opt/de25web/previous           -> the one before (rollback target)
     /opt/de25web/pending            exists while a new release is on test
@@ -42,20 +42,21 @@ API:
     POST /api/fan       {"duty": 0..255}     loop in auto/manual: becomes manual at this duty
     GET  /api/read?reg=N, POST /api/write {"reg": N, "value": V}   raw access
     GET  /api/version               GUI release, previous, whether on test
-    POST /api/update                body: a release .tar.gz; headers X-Sha256, X-Token
+    POST /api/update                localhost only (the RAUC post-install handler): a release
+                                    .tar.gz; headers X-Sha256, X-Token; refused unless its
+                                    BOARD file names this board. From the network: a bundle
     POST /api/update/confirm        keep the release on test (only when all three answer)
     POST /api/update/rollback       back to the previous release (X-Token)
     GET  /api/fpga                  the FPGA core: running build id, installed, previous
-    POST /api/fpga                  body: a core bundle .tar.gz (linux/tools/deploy_fpga.py);
-                                    headers X-Sha256, X-Token, X-Force: 1 (no installed
-                                    manifest). fpga_access.py checks it, loads it (~2 s,
-                                    the registers pause), rolls back if it fails
     POST /api/fpga/reload           load the installed core again (X-Token)
     GET  /api/rsu                   remote system update: running/failed image, boot
-                                    confirmation, the image installed in P1
-    POST /api/rsu                   body: an RSU bundle .tar.gz (linux/tools/make_rsu_bundle.py);
-                                    headers X-Sha256, X-Token, X-No-Reboot: 1. Written to slot
-                                    P1 (image, U-Boot, core), then the board reboots into it
+                                    confirmation, each application image (P1, P2)
+    POST /api/bundle                body: a signed RAUC bundle .raucb (linux/tools/make_bundle.py);
+                                    headers X-Sha256, X-Token. `rauc install` runs detached
+                                    (a GUI release in it restarts this server); 202 at once
+    GET  /api/bundle                that install: running, exit code, its output; rauc present;
+                                    an image bundle (docs/plan_rauc.md) reboots into its slot
+                                    group afterwards
 """
 import argparse
 import collections
@@ -64,6 +65,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import threading
@@ -72,7 +74,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))   # through the "current" link
 sys.path.insert(0, HERE)
 
-from fpga_access import (BOARD_ID, FEATURE_HW_BLINKERS, FAN_MIN_DUTY,  # noqa: E402
+from fpga_access import (BOARD_ID, BOARD_NAME, FEATURE_HW_BLINKERS, FAN_MIN_DUTY,  # noqa: E402
                          REG_BLINKER, REG_BLINKER_ID, REG_FAN_DUTY, REG_FAN_RPM,
                          REG_FAN_STATUS, REG_FAN_TACH, REG_FEATURES, REG_GIT, REG_ID,
                          REG_KEY, REG_LEDS, REG_LEVELS0, REG_LEVELS1, REG_LOOPBACK,
@@ -298,6 +300,15 @@ class Board:
             return self._seq, self._state
 
 
+def fsync_dir(path):
+    """a directory's entries (renames, new links) to the disk"""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 # --------------------------------------------------------------------------
 # GUI releases: install, test, confirm, roll back
 # --------------------------------------------------------------------------
@@ -306,7 +317,7 @@ class Releases:
     is supervisor.sh, outside any release: it reverts a release still
     pending after its test time, or one that keeps crashing."""
 
-    REQUIRED = ("VERSION", "fpga_web.py", "fpga_access.py", "temp_control.py", "static/index.html")
+    REQUIRED = ("VERSION", "BOARD", "fpga_web.py", "fpga_access.py", "temp_control.py", "static/index.html")
 
     def __init__(self, base):
         self.base = base
@@ -317,7 +328,7 @@ class Releases:
         return os.path.basename(os.readlink(p)) if os.path.islink(p) else None
 
     def info(self, running_version):
-        out = {"version": running_version, "managed": self.enabled}
+        out = {"version": running_version, "board": BOARD_NAME, "managed": self.enabled}
         if self.enabled:
             pending = os.path.join(self.base, "pending")
             out.update({
@@ -350,6 +361,11 @@ class Releases:
             version = tar.extractfile("VERSION").read().decode().strip()
             if not version or "/" in version or version.startswith("."):
                 raise ValueError("bad VERSION %r" % version)
+            # two boards on one LAN: a DE25-Standard release (another name in
+            # BOARD, or none) must not land here
+            board_name = tar.extractfile("BOARD").read().decode().strip()
+            if board_name != BOARD_NAME:
+                raise ValueError("this release is for %r, this board is %r" % (board_name, BOARD_NAME))
             rel = "%s-%s" % (version, sha256[:8])
             dest = os.path.join(self.base, "releases", rel)
             tmp = dest + ".tmp"
@@ -363,16 +379,33 @@ class Releases:
                     os.makedirs(os.path.dirname(target), exist_ok=True)
                     with open(target, "wb") as f:
                         f.write(tar.extractfile(m).read())
+                        f.flush()
+                        os.fsync(f.fileno())
+        # Durable before anything points at it: on 2026-10-31 a release
+        # installed seconds before the board stopped (JTAG programming, then
+        # a power cycle) came back with every file 0 bytes after ext4's
+        # journal recovery, and "current" pointed at it - a confirmed release
+        # that never ran. Files fsync'd above, their directories here.
+        for root, dirs, _ in os.walk(tmp):
+            for d in dirs + ["."]:
+                fsync_dir(os.path.join(root, d))
         shutil.rmtree(dest, ignore_errors=True)
         os.rename(tmp, dest)
-        # switch: previous <- current, current <- new, pending marks the test
+        fsync_dir(os.path.join(self.base, "releases"))
+        # switch: previous <- current, current <- new, pending marks the test.
+        # A current still on test was never confirmed: previous stays the
+        # last confirmed release, the one a failed test should go back to
         cur = self._link("current")
-        if cur and cur != rel:
+        on_test = os.path.exists(os.path.join(self.base, "pending"))
+        if cur and cur != rel and not on_test:
             self._symlink("previous", cur)
         self._symlink("current", rel)
         with open(os.path.join(self.base, "pending"), "w") as f:
             f.write(rel + "\n")
-        self._prune(keep={rel, cur})
+            f.flush()
+            os.fsync(f.fileno())
+        fsync_dir(self.base)
+        self._prune(keep={rel, cur, self._link("previous")})
         return rel
 
     def confirm(self, running_release):
@@ -382,6 +415,7 @@ class Releases:
         if open(pending).read().strip() != running_release:
             raise ValueError("the release on test is not the one running")
         os.remove(pending)
+        fsync_dir(self.base)
         return True
 
     def rollback(self):
@@ -402,6 +436,7 @@ class Releases:
             os.remove(tmp)
         os.symlink(os.path.join("releases", rel), tmp)
         os.replace(tmp, os.path.join(self.base, name))         # atomic
+        fsync_dir(self.base)
 
     def _prune(self, keep, max_releases=4):
         d = os.path.join(self.base, "releases")
@@ -414,8 +449,115 @@ class Releases:
 # --------------------------------------------------------------------------
 # HTTP
 # --------------------------------------------------------------------------
-CORE_BUNDLE_MAX = 32 << 20
-RSU_BUNDLE_MAX = 32 << 20
+RAUC_BUNDLE_MAX = 512 << 20          # an image bundle carries the rootfs (step 2)
+
+
+# --------------------------------------------------------------------------
+# RAUC bundles (docs/plan_rauc.md): `rauc install` in its own session
+# --------------------------------------------------------------------------
+class Bundles:
+    """One `rauc install` at a time, in a new session, so it outlives this
+    server: a GUI release in the bundle makes the post-install handler
+    restart the GUI (this process) and then wait for the supervisor's
+    verdict. State in RUN/bundle/: upload.raucb (removed when done), log, rc
+    (written when rauc exits), pid."""
+
+    RAUC = os.environ.get("DE25WEB_RAUC", "/usr/bin/rauc")      # another only in tests
+
+    def __init__(self, run):
+        self.dir = os.path.join(run, "bundle")
+        # the upload itself: on the data partition when there is one (an
+        # image bundle is too big for the rootfs), else beside the state
+        self.upload_dir = os.environ.get("DE25WEB_UPLOAD_DIR") or (
+            "/data/upload" if os.path.ismount("/data") else self.dir)
+        self.lock = threading.Lock()
+        # an upload left by an install the power cut short (seen 2026-10-31,
+        # 46 MB on /data): nothing will use it - unless an install still runs
+        stale = os.path.join(self.upload_dir, "upload.raucb")
+        if os.path.exists(stale) and not self.running():
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+
+    @property
+    def available(self):
+        return os.access(self.RAUC, os.X_OK)
+
+    def _read(self, name):
+        try:
+            with open(os.path.join(self.dir, name)) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def running(self):
+        pid = self._read("pid")
+        if pid is None or self._read("rc") is not None:
+            return False
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except (ValueError, OSError):
+            return False
+
+    def status(self):
+        rc = self._read("rc")
+        log = self._read("log")
+        return {"rauc": self.available, "running": self.running(),
+                "rc": int(rc) if rc and rc.strip().lstrip("-").isdigit() else None,
+                "log": log[-8000:] if log else None,
+                "reboot": os.path.exists(os.path.join(self.dir, "reboot")),
+                "started": os.path.getmtime(os.path.join(self.dir, "pid"))
+                if os.path.exists(os.path.join(self.dir, "pid")) else None}
+
+    def receive(self, rfile, length, sha256):
+        """the upload, streamed to its file (never all of it in memory: an
+        image bundle is hundreds of MB, the board has 1 GB) and hashed on
+        the way; the path, or ValueError (removed again)"""
+        os.makedirs(self.upload_dir, exist_ok=True)
+        bundle = os.path.join(self.upload_dir, "upload.raucb")
+        h, left = hashlib.sha256(), length
+        try:
+            with open(bundle, "wb") as f:
+                while left:
+                    chunk = rfile.read(min(left, 1 << 20))
+                    if not chunk:
+                        raise ValueError(f"the upload ended {left} bytes short")
+                    h.update(chunk)
+                    f.write(chunk)
+                    left -= len(chunk)
+            if h.hexdigest() != sha256.lower():
+                raise ValueError("sha256 does not match the upload")
+        except (ValueError, OSError):
+            if os.path.exists(bundle):
+                os.remove(bundle)
+            raise
+        return bundle
+
+    def start(self, bundle):
+        with self.lock:
+            if self.running():
+                os.remove(bundle)
+                raise RuntimeError("a bundle install is already running")
+            os.makedirs(self.dir, exist_ok=True)
+            for n in ("rc", "log", "pid"):
+                if os.path.exists(os.path.join(self.dir, n)):
+                    os.remove(os.path.join(self.dir, n))
+            d = self.dir
+            # an image bundle's handler leaves "reboot": the new slot group is
+            # primary, boot it - only after rauc has exited 0 (its status saved)
+            script = (f'rm -f "{d}/reboot"; {self.RAUC} install "{bundle}" > "{d}/log" 2>&1; rc=$?; '
+                      f'rm -f "{bundle}"; echo $rc > "{d}/rc.new"; mv "{d}/rc.new" "{d}/rc"; '
+                      f'if [ $rc = 0 ] && [ -e "{d}/reboot" ]; then '
+                      f'echo "rebooting into the new image" >> "{d}/log"; sleep 3; reboot; fi')
+            proc = subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, close_fds=True)
+            with open(os.path.join(d, "pid"), "w") as f:
+                f.write(f"{proc.pid}\n")
+            # reap it if this server is still around when it ends
+            threading.Thread(target=proc.wait, daemon=True).start()
 
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript",
                  ".css": "text/css", ".svg": "image/svg+xml", ".json": "application/json",
@@ -435,6 +577,7 @@ def make_app(board: Board, control: ControlLink, fpga: FpgaClient, releases: Rel
     from urllib.parse import urlparse, parse_qs
 
     static_dir = os.path.join(HERE, "static")
+    bundles = Bundles(run)
 
     def restart_soon():
         # the supervisor starts whatever "current" points at
@@ -498,6 +641,8 @@ def make_app(board: Board, control: ControlLink, fpga: FpgaClient, releases: Rel
                     self._json(FpgaClient(run, timeout=30.0).call(op="core" if p == "/api/fpga" else "rsu"))
                 except FpgaUnavailable as e:
                     self._json({"error": str(e)}, 503)
+            elif p == "/api/bundle":
+                self._json(bundles.status())
             elif p == "/api/read":
                 try:
                     reg = int(parse_qs(url.query)["reg"][0])
@@ -560,10 +705,10 @@ def make_app(board: Board, control: ControlLink, fpga: FpgaClient, releases: Rel
                     self._json({"reg": reg, "value": board.read(reg)})
                 elif p.startswith("/api/update"):
                     self._update(p)
-                elif p in ("/api/fpga", "/api/fpga/reload"):
-                    self._fpga_core(p)
-                elif p == "/api/rsu":
-                    self._rsu()
+                elif p == "/api/fpga/reload":
+                    self._reload_core()
+                elif p == "/api/bundle":
+                    self._bundle()
                 else:
                     self.send_error(404)
             except (KeyError, ValueError, json.JSONDecodeError) as e:
@@ -615,6 +760,13 @@ def make_app(board: Board, control: ControlLink, fpga: FpgaClient, releases: Rel
                 self.close_connection = True        # an upload's body is left unread
                 self._json({"error": "bad or missing X-Token"}, 403)
                 return
+            if p == "/api/update" and not self._local():
+                # updates come as signed RAUC bundles (POST /api/bundle); this
+                # stays for the bundle's post-install handler, on the board
+                self.close_connection = True
+                self._json({"error": "send a signed RAUC bundle to /api/bundle "
+                                     "(linux/tools/make_bundle.py gui, deploy_bundle.py)"}, 403)
+                return
             if p == "/api/update":
                 blob = self._body(limit=8 << 20)
                 rel = releases.install(blob, self.headers.get("X-Sha256", ""))
@@ -627,54 +779,51 @@ def make_app(board: Board, control: ControlLink, fpga: FpgaClient, releases: Rel
             else:
                 self.send_error(404)
 
-        def _fpga_core(self, p):
+        def _local(self):
+            return self.client_address[0] in ("127.0.0.1", "::1")
+
+        def _reload_core(self):
+            self._body()
             if not releases.token_ok(self.headers.get("X-Token")):
-                self.close_connection = True        # an upload's body is left unread
                 self._json({"error": "bad or missing X-Token"}, 403)
                 return
             # a load takes ~2 s plus the checks: its own client, a longer wait
-            slow = FpgaClient(run, timeout=120.0)
-            if p == "/api/fpga/reload":
-                self._body()
-                resp = slow.call_raw(op="reload")
-                self._json(resp, 200 if resp.get("ok") else 500)
-                return
-            blob = self._body(limit=CORE_BUNDLE_MAX)
-            if hashlib.sha256(blob).hexdigest() != self.headers.get("X-Sha256", "").lower():
-                raise ValueError("sha256 does not match the upload")
-            bundle = os.path.join(run, "core-upload.tar.gz")
-            with open(bundle, "wb") as f:
-                f.write(blob)
-            try:
-                resp = slow.call_raw(op="install_core", bundle=bundle,
-                                      force=self.headers.get("X-Force") == "1")
-            finally:
-                os.remove(bundle)
-            status = 200 if resp.get("ok") else 409 if resp.get("refused") else 500
-            self._json(resp, status)
+            resp = FpgaClient(run, timeout=120.0).call_raw(op="reload")
+            self._json(resp, 200 if resp.get("ok") else 500)
 
-        def _rsu(self):
+        def _bundle(self):
             if not releases.token_ok(self.headers.get("X-Token")):
                 self.close_connection = True        # the upload's body is left unread
                 self._json({"error": "bad or missing X-Token"}, 403)
                 return
-            blob = self._body(limit=RSU_BUNDLE_MAX)
-            if hashlib.sha256(blob).hexdigest() != self.headers.get("X-Sha256", "").lower():
-                raise ValueError("sha256 does not match the upload")
-            bundle = os.path.join(run, "rsu-upload.tar.gz")
-            with open(bundle, "wb") as f:
-                f.write(blob)
+            if not bundles.available:
+                self.close_connection = True
+                self._json({"error": "no rauc on this board (an older image)"}, 501)
+                return
+            if bundles.running():
+                self.close_connection = True
+                self._json({"error": "a bundle install is already running"}, 409)
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            if length > RAUC_BUNDLE_MAX:
+                self.close_connection = True
+                raise ValueError(f"body too large ({length} bytes, at most {RAUC_BUNDLE_MAX})")
             try:
-                # erase + write of three QSPI partitions: minutes, not seconds
-                resp = FpgaClient(run, timeout=900.0).call_raw(
-                    op="install_rsu", bundle=bundle, reboot=self.headers.get("X-No-Reboot") != "1")
-            finally:
-                os.remove(bundle)
-            status = 200 if resp.get("ok") else 409 if resp.get("refused") else 500
-            self._json(resp, status)
+                bundle = bundles.receive(self.rfile, length, self.headers.get("X-Sha256", ""))
+            except OSError as e:
+                self.close_connection = True
+                self._json({"error": f"the upload could not be stored: {e}"}, 507)
+                return
+            try:
+                bundles.start(bundle)
+            except RuntimeError as e:
+                self._json({"error": str(e)}, 409)
+                return
+            self._json({"started": True, "size": length}, 202)
 
         def log_message(self, fmt, *args):
-            polled = ("/api/events", "/api/board", "/api/version", "/api/control", "/api/fpga", "/api/rsu")
+            polled = ("/api/events", "/api/board", "/api/version", "/api/control", "/api/fpga", "/api/rsu",
+                      "/api/bundle")
             if not (self.command == "GET" and self.path.startswith(polled)):
                 print("%s - %s" % (self.address_string(), fmt % args), flush=True)
 

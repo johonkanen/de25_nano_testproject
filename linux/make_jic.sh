@@ -16,6 +16,10 @@
 #             (the SPL's RSU multiboot loads the one of the image running)
 #   0xC00000  CORE.FACTORY_IM, 0xD10000 CORE.P1: each image's FPGA core
 #             (HPS-first; U-Boot's preboot, via `rsu running_slot`)
+#   0x700000  P2, 0x800000 SSBL.P2, 0xE20000 CORE.P2: the second application
+#             image (docs/plan_rauc.md, A/B with RAUC), empty: the first
+#             image update over the network fills it. AB=0 leaves them out
+#             (the layout before RAUC)
 # RSU=0: boot info + the one image from 0x000000/0x200000. Both:
 #   0xA00000  u-boot.itb (QSPI_UBOOT_OFFS, the SPL's CONFIG_SYS_SPI_U_BOOT_OFFS)
 #   0xC00000  HPS-first only: the FPGA core (QSPI_CORE_OFFS; RSU=1: CORE.FACTORY_IM) - docs/hps_first.md
@@ -30,7 +34,8 @@
 # `bridge enable` before Linux in either mode.
 #
 # Env overrides: SOF=, SPL=, JIC=, UBOOT_ITB= (empty: bitstream + SPL only,
-# the old layout), QSPI_UBOOT_OFFS= (must match the U-Boot build).
+# the old layout), QSPI_UBOOT_OFFS= (must match the U-Boot build), RSU=0/1,
+# AB=0/1 (P2; default 1).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +50,7 @@ QSPI_CORE_OFFS="${QSPI_CORE_OFFS:-0x00C00000}"
 # layout (one image at 0x200000). FACTORY_SOF= puts another build in the
 # factory slot (default: the same .sof as P1).
 RSU="${RSU:-1}"
+AB="${AB:-1}"
 CORE_RBF="${CORE_RBF:-${HERE}/build_output/de25_nano.core.rbf}"
 MANIFEST="${CORE_RBF%.rbf}.json"
 
@@ -70,7 +76,7 @@ if quartus_pfg -c "${SOF}" "${CORE_RBF}" -o hps_core_only=ON > "${JIC%.jic}_core
     HPS_FIRST=1
     echo ">> HPS-first .sof: core in ${CORE_RBF} ($(stat -c %s "${CORE_RBF}") bytes) - copy it to the SD card's FAT partition"
     # the core's manifest (fpga_access.py checks it before a load over the
-    # network, linux/tools/deploy_fpga.py sends it along):
+    # network; a RAUC core bundle carries it, make_bundle.py core):
     #   build_id          register 19 of this build (build_id_pkg.vhd)
     #   periphery_sha256  what the first stage fixes and a core must match: the
     #                     fitter's pin table (every pin's location, direction and
@@ -104,7 +110,8 @@ except (OSError, subprocess.CalledProcessError):
 build_id = int(m.group(1), 16)
 manifest = {"format": 1, "core_size": len(core), "core_sha256": hashlib.sha256(core).hexdigest(),
             "build_id": build_id, "built": time.strftime("%FT%TZ", time.gmtime(build_id)),
-            "periphery_sha256": h.hexdigest(), "git": git}
+            "periphery_sha256": h.hexdigest(), "git": git,
+            "board": "de25-nano"}      # the board refuses a core for another one
 with open(out, "w") as f:
     json.dump(manifest, f, indent=1)
     f.write("\n")
@@ -182,6 +189,13 @@ PYCORE
                  part SSBL.FACTORY_IM 0x500000 0x5FFFFF 0
                  part SSBL.P1 0x600000 0x6FFFFF 0
                  part UBOOT $(( QSPI_UBOOT_OFFS )) $(( QSPI_UBOOT_OFFS + 0xFFFFF )) 0)"
+        if (( AB )); then
+            # P2 and its U-Boot (its core below): in the free space, nothing
+            # above moves. No assignment - empty until an update writes them.
+            PARTS="${PARTS}
+$(part P2 0x700000 0x7FFFFF 0
+  part SSBL.P2 0x800000 0x8FFFFF 0)"
+        fi
         if (( HPS_FIRST )); then
             # a core per image (R3b): U-Boot's preboot loads CORE.<image>
             # (`rsu running_slot`); the factory image's sits where U-Boots
@@ -189,6 +203,11 @@ PYCORE
             PARTS="${PARTS}
 $(part CORE.FACTORY_IM $(( QSPI_CORE_OFFS )) $(( QSPI_CORE_OFFS + 0x10FFFF )) 0)
 $(part CORE.P1 $(( QSPI_CORE_OFFS + 0x110000 )) $(( QSPI_CORE_OFFS + 0x21FFFF )) 0)"
+            if (( AB )); then
+                (( QSPI_CORE_OFFS + 0x32FFFF < 0x1000000 )) || { echo "CORE.P2 does not fit the 16 MB"; exit 1; }
+                PARTS="${PARTS}
+$(part CORE.P2 $(( QSPI_CORE_OFFS + 0x220000 )) $(( QSPI_CORE_OFFS + 0x32FFFF )) 0)"
+            fi
             CORE_ASSIGN="        <assignment page=\"0\" partition_id=\"CORE.FACTORY_IM\">
             <raw_file_id>Raw_File_2</raw_file_id>
         </assignment>
@@ -211,6 +230,7 @@ $(part CORE.P1 $(( QSPI_CORE_OFFS + 0x110000 )) $(( QSPI_CORE_OFFS + 0x21FFFF ))
         </assignment>"
         echo ">> RSU layout: factory image 0x220000, P1 0x400000, SPT/CPB 0x320000,"
         echo "   their U-Boots SSBL.FACTORY_IM 0x500000, SSBL.P1 0x600000"
+        (( AB )) && echo "   P2 0x700000, SSBL.P2 0x800000, CORE.P2 $(printf '%#x' $(( QSPI_CORE_OFFS + 0x220000 ))) - empty (AB=1)"
     else
         BITSTREAMS="        <bitstream id=\"Bitstream_1\">
             <path hps_path=\"${SPL}\">${SOF}</path>

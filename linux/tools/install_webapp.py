@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
 install_webapp.py - one-time install of the web GUI on a running DE25-Nano
-(Alpine rootfs). After this, GUI updates go over HTTP: deploy_web.py, or
-the GUI's own "GUI release" panel.
+(Alpine rootfs), for a card written before the image carried the GUI
+(make_sdcard_image.sh installs it too). After this, GUI updates go over HTTP
+as signed RAUC bundles: make_bundle.py gui + deploy_bundle.py, or the GUI's
+own "Update" panel (docs/plan_rauc.md).
 
 Driven over the HPS UART1 serial console, like push_to_nano.py (the board
 has no ssh): it
@@ -34,7 +36,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from deploy_web import pack_release                      # noqa: E402
+from payloads import pack_release                         # noqa: E402
 
 try:
     import serial
@@ -122,7 +124,9 @@ def main():
             con.must("apk add python3", timeout=300, what="apk add python3 (is the board online?)")
 
     print(f">> pushing {len(blob)} bytes ({rel_name} + supervisor)")
-    con.ser.write(f"nc -l -p {args.port} > /tmp/de25web.tar.gz\n".encode())
+    # stdin /dev/null and -w: busybox nc then ends with the transfer (with the
+    # console as stdin it waits on, and the shell never comes back)
+    con.ser.write(f"nc -l -p {args.port} -w 5 < /dev/null > /tmp/de25web.tar.gz\n".encode())
     time.sleep(1.0)
     with socket.create_connection((args.nano_ip, args.port), timeout=10) as sock:
         sock.sendall(blob)
@@ -160,7 +164,7 @@ def main():
         time.sleep(1)
         try:
             print(">> answering:", urllib.request.urlopen(url, timeout=3).read().decode())
-            print(f">> GUI: http://{args.nano_ip}/   updates: python3 linux/tools/deploy_web.py")
+            print(f">> GUI: http://{args.nano_ip}/   updates: make_bundle.py gui + deploy_bundle.py")
             return 0
         except OSError:
             pass

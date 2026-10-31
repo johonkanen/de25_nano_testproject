@@ -34,12 +34,17 @@ the build script).
 |------|------|
 | `build_de25_nano_linux.sh` | orchestrator — toolchain, ATF, U-Boot, kernel, toybox initramfs, `sdcard.img` |
 | `make_jic.sh` | combines the SPL with `output_files/de25_nano_uart.sof` into a QSPI `.jic` |
-| `tools/setup_alpine_rootfs.sh` | replaces the toybox initramfs with a real, persistent Alpine Linux rootfs — see [Real rootfs](#real-rootfs-alpine-linux) |
+| `tools/make_sdcard_image.sh`, `tools/alpine_rootfs_config.sh`, `tools/make_rootfs_base.sh` | the SD card image, without root: the A/B layout of [docs/plan_rauc.md](../docs/plan_rauc.md) (FAT, a rootfs per QSPI image, `/data`) and `build_output/rootfs.ext4` for image bundles — see [Real rootfs](#real-rootfs-alpine-linux) |
+| `tools/sd_recover.py` | writes the card from U-Boot over TFTP |
 | `tools/push_to_nano.py` | pushes/runs a file on the board over the network, driven from the serial console — see [Writing and running your own software](#writing-and-running-your-own-software) |
 | `webapp/` | the board's web GUI (board drawing, LED blinker picker, fan) — see [webapp/README.md](webapp/README.md) |
 | `board/de25web-supervisor.sh` | runs the web GUI on the board, reverts a GUI update that fails its test |
 | `tools/install_webapp.py` | one-time web GUI install on a running board (serial console) |
-| `tools/deploy_web.py` | web GUI update over HTTP, with test and automatic rollback |
+| `build_rauc.sh` | RAUC 1.15.2, static, for the board and this PC (docker; `build_output/rauc/`) |
+| `board/rauc/` | the board's RAUC: `system.conf` (A/B slot groups P1/P2, repositories `gui`, `core`), `post-install`, `bootloader` (boot backend on `rsu_client`), `image-hook` |
+| `tools/rauc_keys.sh` | the development CA and signing key, once, in `~/.de25_rauc_keys` (never in the repo; shared with the DE25-Standard - `compatible` keeps the boards apart) |
+| `tools/make_bundle.py`, `tools/deploy_bundle.py` | a signed bundle (`gui`, `core`, `image`) and its install over HTTP - every update over the network ([docs/network_updates.md](../docs/network_updates.md)) |
+| `tools/supervisor_test.py`, `tools/rauc_handler_test.py`, `tools/rauc_backend_test.py` | host tests (busybox, `--sim`, stand-ins for `rsu_client` and `rauc install`) |
 | `tools/gui_test.py` | drives the web GUI in headless Chromium (board or `fpga_web.py --sim`) |
 
 ## Prerequisites
@@ -146,16 +151,15 @@ rw init=/sbin/init ramdisk_size=10000000 earlycon panic=-1 nosmp
 kvm-arm.mode=nvhe`) already matches this initramfs-based boot — no need to
 change it.
 
-To skip retyping this every boot, save it as the default:
-```
-setenv bootcmd 'fatload mmc 0:1 0x82000000 Image; fatload mmc 0:1 0x86000000 socfpga_agilex5_de25_nano.dtb; fatload mmc 0:1 0x90000000 initramfs.cpio; booti 0x82000000 0x90000000:${filesize} 0x86000000'
-saveenv
-```
-If `saveenv` fails with `Saving Environment to UBI... Partition root not
-found!`, the failed QSPI/NAND boot-script probes earlier in this same boot
-switched the active environment backend away from FAT - force it back
-first: `env select FAT` then `env save` (equivalent to `saveenv`, but
-lets you pick the target).
+**Never `saveenv` / `env save` a `bootcmd`.** This U-Boot keeps its
+environment in `uboot.env` on the FAT partition (`CONFIG_ENV_IS_IN_FAT`),
+and a saved one replaces the built-in boot command - the one that boots
+each QSPI image's own rootfs (`rsu running_slot` -> `mmc 0:2/3/5`,
+docs/plan_rauc.md). A saved `bootcmd` would pin every image to one rootfs
+and break the A/B updates without any error. The card from
+`make_sdcard_image.sh` has no `uboot.env`; if one turns up, delete it
+(`fatrm mmc 0:1 uboot.env` from U-Boot, or `env default -a` and reset
+without saving). The manual commands above are for a toybox bring-up only.
 
 ## Real rootfs (Alpine Linux)
 
@@ -165,71 +169,37 @@ Swaps the in-RAM toybox rootfs for a real, persistent one: Alpine Linux
 (musl libc) and `apk`, a working package manager - `apk add <anything>`
 just works once networking is up.
 
-### One-time setup
+### The card
 
-Needs the SD card in a reader on the *host* (not the board) - there's no
-`fdisk`/`mkfs.ext4`/`tar` on the board's toybox rootfs, so the
-partitioning can't be done remotely:
+`linux/tools/make_sdcard_image.sh` builds the whole card as one image
+(`build_output/sdcard_alpine.img.gz`), without root; write it with
+`linux/tools/sd_recover.py` (from U-Boot over TFTP) or `dd`. The layout is
+the A/B one of [docs/plan_rauc.md](../docs/plan_rauc.md):
 
-```bash
-sudo ./linux/tools/setup_alpine_rootfs.sh
-```
+| partition | what |
+|---|---|
+| p1 FAT | each QSPI image's `u-boot_<slot>.itb` and `de25_nano_<slot>.core.rbf`, a fallback kernel + `extlinux.conf` |
+| p2 | the factory image's rootfs |
+| p3 | P1's rootfs (RAUC `rootfs.0`) |
+| p5 (in p4) | P2's rootfs (RAUC `rootfs.1`) |
+| p6 (in p4) | `/data`: the web GUI, token, MAC, address, each image's core, RAUC's state |
 
-This **repartitions the whole card** (destroys the current single-FAT32
-"superfloppy" layout `build_de25_nano_linux.sh`'s `sdcard.img` writes -
-`parted print` on that layout reports `Partition Table: loop`, meaning
-there's no real MBR to just add a partition to) into:
-- partition 1 (FAT32, ~150MB): `u-boot.itb`, `Image`, the board's `.dtb`
-  (restored automatically from `build_output/`)
-- partition 2 (ext4, rest of the card): Alpine's minirootfs, with
-  networking/hostname/NTP baked into `/etc/rc.local` (see
-  [Networking](#networking) below for the static IP background) and a
-  minimal hand-written `/etc/inittab` (no `openrc` - just mounts
-  `/proc`/`/sys`/`/dev`, runs `rc.local`, then spawns a login-free shell
-  directly on `ttyS0`, matching the toybox setup's dev-friendly style).
-  `DEV`, `NANO_IP`, `NANO_GW`, and `ALPINE_VERSION` env vars override the
-  defaults.
-
-Put the card back in the board and power-cycle.
-
-### Boot commands (one-time, persists after)
-
-Same U-Boot prompt as [Boot commands](#boot-commands) above, but no
-initrd this time - root mounts straight from the ext4 partition:
-
-```
-fatload mmc 0:1 0x82000000 Image
-fatload mmc 0:1 0x86000000 socfpga_agilex5_de25_nano.dtb
-setenv bootargs 'console=ttyS0,115200 root=/dev/mmcblk0p2 rw rootwait earlycon panic=-1 nosmp kvm-arm.mode=nvhe'
-booti 0x82000000 - 0x86000000
-```
-
-To make this the permanent default (recommended - after this, every power
-cycle boots straight to a working Alpine shell with no manual steps at
-all):
-```
-setenv bootcmd 'fatload mmc 0:1 0x82000000 Image; fatload mmc 0:1 0x86000000 socfpga_agilex5_de25_nano.dtb; booti 0x82000000 - 0x86000000'
-env select FAT
-env save
-```
-(`env select FAT` first, same reason as the toybox bootcmd note above.)
-
-Hardware-confirmed end to end: after this, a cold power cycle alone (zero
-manual commands) reaches a shell with `hostname` = `de25-nano`, `eth0` on
-the static IP, correct time (`date` matching real time, not the 1970
-epoch a board with no RTC starts at), and `apk add htop` successfully
-downloading, verifying (TLS - which is *why* the NTP sync matters:
-without a correct clock, cert validation fails), and installing a real
-package.
+All three rootfs slots get the same image (`build_output/rootfs.ext4`,
+Alpine + python3 + e2fsprogs, built in docker by `make_rootfs_base.sh`).
+U-Boot boots the rootfs of the image the SDM started: its `/boot/Image`
+and DT, `root=/dev/mmcblk0pN` (`build_de25_nano_linux.sh`'s boot command).
+No `saveenv` needed. The minimal hand-written `/etc/inittab` (no `openrc`)
+mounts `/proc`/`/sys`/`/data`, runs `rc.local`, then spawns a login-free
+shell on `ttyS0`. `BOARD_IP`, `BOARD_GW` override the address.
 
 ### There's no RTC
 
 `date` starts at the Unix epoch every boot (no battery-backed clock on
-this board) - `rc.local`'s `ntpd -q -n -p pool.ntp.org` (after a `sleep
-2` for the link to actually finish training; without it this races and
-silently fails on a fair number of boots) fixes it, but only once
-networking is up. If you need correct time earlier in boot than that,
-this doesn't solve it.
+this board) - `rc.local` runs `ntpd -q -n -p pool.ntp.org` in the
+background once the gateway answers, so only after networking is up.
+RAUC checks bundle certificates at the bundle's signing time
+(`use-bundle-signing-time=true` in `board/rauc/system.conf`), so an
+install does not depend on the clock.
 
 ## Writing and running your own software
 

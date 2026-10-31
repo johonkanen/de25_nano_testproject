@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gui_test.py [url] [--shots DIR] - drive the DE25-Nano web GUI in a real
+"""gui_test.py [url] [--shots DIR] [--reload-core] [--bundle X.raucb] - drive the DE25-Nano web GUI in a real
 (headless) Chromium over the DevTools protocol: open the page, click each
 blinker mode and check the page (and the register file behind it) follow,
 toggle an LED in software mode, check the temperature control plot renders
@@ -7,8 +7,13 @@ and its mode buttons, setpoint and the fan slider reach the controller (the
 loop's settings are put back afterwards), check the FPGA core card shows
 the running build, then screenshot the page at desktop and phone widths.
 --reload-core also clicks the card's Reload (the board pauses ~2 s; the
-token from ~/.de25web_token) and checks the blinker mode survives it. Exit status 1 when the page does not show what
-was expected.
+token from ~/.de25web_token) and checks the blinker mode survives it.
+--bundle PATH (repeatable) also installs a RAUC bundle through the Update
+card, as a person would (the file picked into the input, the token typed):
+first with a wrong token (refused), then with the right one, and follows it
+- a GUI release: the page reloads into it and confirms it, and `rauc
+install` ends with exit 0; a core: "Installed." and the build runs. Exit
+status 1 when the page does not show what was expected.
 
 Works against the board or a local `fpga_web.py --sim`:
     python3 linux/webapp/fpga_web.py --sim --port 8000 &
@@ -37,6 +42,11 @@ if "--shots" in ARGV:
 RELOAD_CORE = "--reload-core" in ARGV
 if RELOAD_CORE:
     ARGV.remove("--reload-core")
+BUNDLES = []
+while "--bundle" in ARGV:
+    i = ARGV.index("--bundle")
+    BUNDLES.append(os.path.abspath(ARGV[i + 1]))
+    del ARGV[i:i + 2]
 URL = ARGV[0] if ARGV else "http://192.168.1.222/"
 PORT = 9224
 MODES = ["off", "counter", "scanner", "breathing", "sparkle", "software"]
@@ -208,13 +218,70 @@ def core_tests(page):
     token_file = os.path.expanduser("~/.de25web_token")
     token = open(token_file).read().strip() if os.path.exists(token_file) else ""
     mode = api("/api/board")["blinker"]["name"]
-    page.js(f'document.getElementById("core-token").value = {json.dumps(token)}')
+    page.js(f'document.getElementById("token").value = {json.dumps(token)}')
     page.js('document.getElementById("core-reload").click()')
     msg = wait_for(lambda: (lambda t: t if t.startswith(("Reloaded", "Reload failed")) else None)(
         page.js('document.getElementById("core-msg").textContent')), timeout=30)
     after = wait_for(lambda: (lambda b: b if b.get("blinker") else None)(api("/api/board")), timeout=5)
     check(bool(msg) and msg.startswith("Reloaded") and after and after["blinker"]["name"] == mode,
           f"core card Reload: {msg!r}, blinker {mode} -> {after and after['blinker']['name']}")
+
+
+def bundle_tests(page, path):
+    """a RAUC bundle through the Update card, as a person would"""
+    token = open(os.path.expanduser("~/.de25web_token")).read().strip()
+    name = os.path.basename(path)
+
+    def pick():
+        root = page.call("DOM.getDocument")["root"]["nodeId"]
+        node = page.call("DOM.querySelector", nodeId=root, selector="#update-file")["nodeId"]
+        page.call("DOM.setFileInputFiles", files=[path], nodeId=node)
+
+    def submit(tok):
+        page.js(f'document.getElementById("token").value = {json.dumps(tok)}')
+        page.js('document.querySelector("#update-form button[type=submit]").click()')
+
+    msg = lambda: page.js('document.getElementById("update-msg").textContent') or ""
+    # a wrong token: refused before the body, nothing installed
+    pick()
+    submit("wrong-token")
+    shown = wait_for(lambda: (lambda m: m if m.startswith("Not installed") else None)(msg()), 60)
+    check(bool(shown) and "X-Token" in shown, f"Update card, {name}, wrong token: {shown!r}")
+    # the right token
+    before = api("/api/version")["release"]
+    core_before = api("/api/fpga").get("running_build_id")
+    page.js("window.__before_install = 1")
+    pick()
+    submit(token)
+    t0 = time.time()
+    outcome = None
+    while time.time() - t0 < 300 and outcome is None:
+        time.sleep(1)
+        try:
+            reloaded = page.js("window.__before_install === undefined")
+            m = msg()
+        except Exception:                       # the page reloading under us
+            continue
+        if reloaded:
+            outcome = "reloaded"
+        elif m.startswith(("Installed", "rauc install failed", "Not installed")):
+            outcome = m
+    if outcome == "reloaded":
+        # a GUI release: the new page confirms it (loadVersion), which lets
+        # rauc install finish
+        v = wait_for(lambda: (lambda v: v if v.get("release") != before and not v.get("pending") else None)(
+            api("/api/version")), 60)
+        b = wait_for(lambda: (lambda b: b if b.get("rc") is not None else None)(api("/api/bundle")), 60)
+        page_rel = page.js('document.getElementById("ver").textContent')
+        check(bool(v) and bool(b) and b.get("rc") == 0 and page_rel == v.get("release"),
+              f"Update card, {name}: page reloaded into {page_rel!r}, confirmed "
+              f"(was {before!r}), rauc install exit {b and b.get('rc')} - {time.time() - t0:.0f} s")
+    else:
+        b = api("/api/bundle")
+        core = api("/api/fpga")
+        check(outcome is not None and outcome.startswith("Installed") and b.get("rc") == 0,
+              f"Update card, {name}: {outcome!r}, rauc install exit {b.get('rc')}, core "
+              f"{core_before} -> {core.get('running_build_id')} - {time.time() - t0:.0f} s")
 
 
 def shot(page, name, width, height):
@@ -286,14 +353,18 @@ try:
 
     control_tests(page)
     core_tests(page)
+    for b in BUNDLES:
+        bundle_tests(page, b)
     rsu = api("/api/rsu")
     if rsu.get("rsu"):
         shown = wait_for(lambda: (lambda t: t if t and t != "-" else None)(
             page.js('document.getElementById("rsu-image").textContent')))
         pill = page.js('document.getElementById("rsu-confirm").textContent')
         p1 = page.js('document.getElementById("rsu-p1").textContent')
-        check(shown in ("P1", "factory image") and pill in ("confirmed", "fallback image", "on test"),
-              f"FPGA image card: running {shown!r}, {pill!r}, P1 holds {p1!r} (board: {rsu.get('confirm')!r})")
+        p2 = page.js('document.getElementById("rsu-p2").textContent')
+        check(shown in ("P1", "P2", "factory image") and pill in ("confirmed", "fallback image", "on test")
+              and ("running" in (p1 + p2)) == (shown in ("P1", "P2")),
+              f"FPGA image card: running {shown!r}, {pill!r}, P1 {p1!r}, P2 {p2!r} (board: {rsu.get('confirm')!r})")
 
     if SHOTS:
         time.sleep(2)

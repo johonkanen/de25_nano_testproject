@@ -146,7 +146,8 @@ and boots it. The first boot installs `python3` (needs internet); copy
 
 ## Applying a new FPGA image without a power cycle
 
-- **New fabric, Linux keeps running:** `linux/tools/deploy_fpga.py` (or
+- **New fabric, Linux keeps running:** a RAUC core bundle (`make_bundle.py core`
+  + `deploy_bundle.py`, docs/network_updates.md) (or
   `fpga-reload [new.core.rbf]` on the board) - ~2 s, docs/hps_first.md.
   The core must come from a build with the same periphery (pins, HPS/DDR
   configuration); the manifest's periphery hash is checked before a load.

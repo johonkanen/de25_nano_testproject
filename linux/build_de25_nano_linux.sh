@@ -145,9 +145,20 @@ pushd "${UBOOT_DIR}" >/dev/null
     # leaves them all in reset (rstmgr brgmodrst = 0xf), and the first
     # LWH2F access from Linux then dies with SIGBUS (the web GUI's register
     # reads). Terasic's U-Boot released them; upstream needs `bridge enable`.
-    scripts/config --set-str CONFIG_BOOTCOMMAND "bridge enable; run distro_bootcmd"
+    # Each image boots its own rootfs (docs/plan_rauc.md, A/B):
+    # `rsu running_slot` FACTORY_IMAGE -> mmc 0:2, P1 -> 0:3, P2 -> 0:5
+    # (no RSU layout: 0:2). The kernel and DT come from that rootfs's /boot,
+    # root= says which partition it is (RAUC finds the booted slot from it).
+    # A rootfs without /boot/Image (cards from before the A/B layout) falls
+    # back to distro boot: the FAT's extlinux.conf. No double quotes inside
+    # (the string goes into .config as it is) and no "&" (scripts/config
+    # puts it through sed, where & is the matched text - the DE25-Standard's
+    # lesson) - checked below.
+    BOOTARGS_COMMON="console=ttyS0,115200 rw rootwait earlycon panic=-1 kvm-arm.mode=nvhe watchdog.open_timeout=120"
+    scripts/config --set-str CONFIG_BOOTCOMMAND "bridge enable; setenv rootpart 2; if rsu running_slot rsu_slot; then if test \${rsu_slot} = P1; then setenv rootpart 3; elif test \${rsu_slot} = P2; then setenv rootpart 5; fi; fi; echo rootfs mmc 0:\${rootpart}; if load mmc 0:\${rootpart} \${kernel_addr_r} /boot/Image; then if load mmc 0:\${rootpart} \${fdt_addr_r} /boot/${LINUX_DTB}; then setenv bootargs ${BOOTARGS_COMMON} root=/dev/mmcblk0p\${rootpart}; booti \${kernel_addr_r} - \${fdt_addr_r}; fi; fi; echo no /boot/Image on mmc 0:\${rootpart} - distro boot; run distro_bootcmd"
     make olddefconfig
-    grep -q '^CONFIG_BOOTCOMMAND="bridge enable; run distro_bootcmd"$' .config || {
+    grep -q '^CONFIG_BOOTCOMMAND="bridge enable; setenv rootpart 2; .*run distro_bootcmd"$' .config &&
+        [[ "$(grep -c 'CONFIG_BOOTCOMMAND' .config)" == 1 ]] || {
         echo "ERROR: CONFIG_BOOTCOMMAND not set"; exit 1; }
     # HPS-first images (build_de25_nano_uart.tcl, HPS_FIRST=1): the SDM
     # leaves the FPGA core unconfigured, so load it before anything else -
@@ -162,7 +173,7 @@ pushd "${UBOOT_DIR}" >/dev/null
     # layout: de25_nano.core.rbf, else the QSPI copy at QSPI_CORE_OFFS. The
     # console is silent until the core is in (HPS UART1 runs through the
     # fabric). A card core that reads but does not load (damaged, e.g. by a
-    # power cut while linux/tools/deploy_fpga.py wrote it) falls back to
+    # power cut while a core update wrote it) falls back to
     # the QSPI copy too.
     scripts/config --enable CONFIG_USE_PREBOOT
     scripts/config --set-str CONFIG_PREBOOT "if itest.l *0x10d120dc != 3; then if rsu running_slot rsu_slot && env exists rsu_slot_core; then setenv core_file de25_nano_\${rsu_slot}.core.rbf; setenv core_offs \${rsu_slot_core}; else setenv core_file de25_nano.core.rbf; setenv core_offs $(printf '%#x' "${QSPI_CORE_OFFS}"); fi; if load mmc 0:1 \${loadaddr} \${core_file} && fpga load 0 \${loadaddr} \${filesize}; then echo core \${core_file} from SD; else sf probe && sf read \${loadaddr} \${core_offs} 0x1000 && env import -t \${loadaddr} && setexpr core_data \${core_offs} + 0x1000 && sf read \${loadaddr} \${core_data} \${core_size} && fpga load 0 \${loadaddr} \${core_size} && echo core from QSPI \${core_offs}; fi; fi"
@@ -244,12 +255,16 @@ DTSEOF
     # a .core.rbf from /lib/firmware (docs/hps_first_boot_research.md)
     # Remote system update (docs/remote_system_update_plan.md): the SDM's
     # RSU service, for librsu / rsu_client
-    for c in FPGA_MGR_STRATIX10_SOC FPGA_BRIDGE FPGA_REGION OF_FPGA_REGION INTEL_STRATIX10_RSU; do
+    # RAUC bundles (docs/plan_rauc.md): a squashfs checked by dm-verity -
+    # BLK_DEV_DM, DM_VERITY, CRYPTO_SHA256 (SQUASHFS and BLK_DEV_LOOP are in
+    # the defconfig, checked with them)
+    for c in FPGA_MGR_STRATIX10_SOC FPGA_BRIDGE FPGA_REGION OF_FPGA_REGION INTEL_STRATIX10_RSU \
+             BLK_DEV_DM DM_VERITY CRYPTO_SHA256; do
         scripts/config --enable "CONFIG_${c}"
     done
     make olddefconfig
     for c in FPGA_MGR_STRATIX10_SOC FPGA_BRIDGE FPGA_REGION OF_FPGA_REGION OF_OVERLAY OF_CONFIGFS \
-             INTEL_STRATIX10_RSU; do
+             INTEL_STRATIX10_RSU BLK_DEV_DM DM_VERITY CRYPTO_SHA256 SQUASHFS SQUASHFS_ZLIB BLK_DEV_LOOP; do
         grep -q "^CONFIG_${c}=y$" .config || { echo "ERROR: CONFIG_${c} not built in"; exit 1; }
     done
     make -j"${JOBS}" Image "intel/${LINUX_DTB}"
