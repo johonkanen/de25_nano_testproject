@@ -58,9 +58,10 @@ at the bundle's signing time, `use-bundle-signing-time=true`).
 | image bundle into P2, then into P1 | each confirmed, ~95-100 s from upload (rootfs ~42 s, QSPI 7-16 s, reboot, confirmation at 11-12 s) |
 | `pkill -KILL rsu-confirm` on a new P2 | "watchdog did not stop!", the SDM loads P1, P2 recorded failed, RAUC P2 `bad`, `deploy_bundle.py` reports the fallback |
 | power cut during the rootfs write | P1 boots and confirms, `/data` clean, P2 disabled / `bad`; the next install into P2 is confirmed and clears the failure record |
+| core bundle with a new build (1793455138, same periphery hash) | loaded on the running board in 7 s, register 19 shows the new build |
+| an intact core whose manifest names another build id | loaded, the build-id check failed, the previous core loaded back, the install fails |
 
-Not yet done: a core bundle that loads a *different* build (needs a new
-FPGA build).
+Every planned test passed.
 
 ## Findings
 
