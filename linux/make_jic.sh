@@ -35,7 +35,7 @@
 #
 # Env overrides: SOF=, SPL=, JIC=, UBOOT_ITB= (empty: bitstream + SPL only,
 # the old layout), QSPI_UBOOT_OFFS= (must match the U-Boot build), RSU=0/1,
-# AB=0/1 (P2; default 1).
+# AB=0/1 (P2; default 1), QUARTUS_BIN= (where quartus_pfg is, when not on PATH).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,6 +62,13 @@ MANIFEST="${CORE_RBF%.rbf}.json"
 DEVICE="${DEVICE:-MT25QU128}"
 FLASH_LOADER="${FLASH_LOADER:-A5EB013BB23BCS}"
 
+# quartus_pfg: QUARTUS_BIN (default Quartus Prime Pro 26.3), else PATH.
+# Without it the HPS-first test below fails and an HPS-first .sof would be
+# taken for FPGA-first (2026-10-31: the core deleted, no .jic)
+QUARTUS_BIN="${QUARTUS_BIN:-$HOME/altera_pro/26.3/quartus/bin}"
+[[ -x "${QUARTUS_BIN}/quartus_pfg" ]] && export PATH="${QUARTUS_BIN}:${PATH}"
+command -v quartus_pfg > /dev/null || { echo "no quartus_pfg (PATH, QUARTUS_BIN=${QUARTUS_BIN})"; exit 1; }
+
 [[ -f "${SOF}" ]] || { echo "missing ${SOF} - build the FPGA first"; exit 1; }
 [[ -f "${SPL}" ]] || { echo "missing ${SPL} - run build_de25_nano_linux.sh first"; exit 1; }
 
@@ -80,14 +87,21 @@ if quartus_pfg -c "${SOF}" "${CORE_RBF}" -o hps_core_only=ON > "${JIC%.jic}_core
     #   build_id          register 19 of this build (build_id_pkg.vhd)
     #   periphery_sha256  what the first stage fixes and a core must match: the
     #                     fitter's pin table (every pin's location, direction and
-    #                     I/O standard, the HPS's too; it names the Quartus
-    #                     version and the device) and the HPS and EMIF IP. The
-    #                     phase-1 bitstream itself is no key - two builds of one
-    #                     periphery differ in it (per-build hashes), and the SDM
-    #                     loads either's core (tested 2026-10-17).
-    python3 - "${CORE_RBF}" "${MANIFEST}" "${HERE}/.." "${SOF}" << 'PYMAN'
+    #                     I/O standard, the HPS's too), the HPS and EMIF IP, and
+    #                     the two Quartus versions: the one that compiled the
+    #                     .sof (its .asm.rpt) and this quartus_pfg. The same
+    #                     .sof through 26.1.1's and 26.3's quartus_pfg gave
+    #                     cores that differ in 383864 of 1036288 bytes
+    #                     (2026-10-31), so a core only fits a first stage from
+    #                     the same tools. The phase-1 bitstream itself is no
+    #                     key - two builds of one periphery differ in it
+    #                     (per-build hashes), and the SDM loads either's core
+    #                     (tested 2026-10-17).
+    #   quartus, quartus_pfg  those versions, for people
+    PFG_VERSION="$(quartus_pfg --version | sed -n 's/^Version \(.*\)$/\1/p' | head -1)"
+    python3 - "${CORE_RBF}" "${MANIFEST}" "${HERE}/.." "${SOF}" "${PFG_VERSION}" << 'PYMAN'
 import hashlib, json, os, re, subprocess, sys, time
-core_path, out, top, sof = sys.argv[1:]
+core_path, out, top, sof, pfg_version = sys.argv[1:]
 core = open(core_path, "rb").read()
 pkg = os.path.join(top, "build_id_pkg.vhd")
 m = re.search(r'build_id\s*:.*x"([0-9a-fA-F]{8})"', open(pkg).read())
@@ -102,6 +116,18 @@ for line in open(pins):
         h.update(line.rstrip().encode() + b"\n")
 for ip in ("hps/ip/hps_subsys/agilex_hps.ip", "hps/ip/qsys_top/emif_io96b_hps.ip"):
     h.update(hashlib.sha256(open(os.path.join(top, ip), "rb").read()).digest())
+# the Quartus that compiled the .sof (the assembler's report beside it) and
+# the quartus_pfg that wrote the core and the first stage
+asm = sof[:-len(".sof")] + ".asm.rpt"
+m_q = re.search(r"Quartus Prime Version (.+)", open(asm).read()) if os.path.exists(asm) else None
+if not m_q:
+    sys.exit(f"no Quartus version in {asm}")
+if os.path.getmtime(asm) + 60 < os.path.getmtime(sof):
+    sys.exit(f"{asm} is older than {sof} - not the report of this .sof")
+if not pfg_version:
+    sys.exit("no quartus_pfg version")
+quartus = m_q.group(1).strip()
+h.update(f"quartus {quartus}\nquartus_pfg {pfg_version}\n".encode())
 try:
     git = subprocess.check_output(["git", "describe", "--always", "--dirty"], cwd=top,
                                   text=True, stderr=subprocess.DEVNULL).strip()
@@ -111,11 +137,13 @@ build_id = int(m.group(1), 16)
 manifest = {"format": 1, "core_size": len(core), "core_sha256": hashlib.sha256(core).hexdigest(),
             "build_id": build_id, "built": time.strftime("%FT%TZ", time.gmtime(build_id)),
             "periphery_sha256": h.hexdigest(), "git": git,
+            "quartus": quartus, "quartus_pfg": pfg_version,
             "board": "de25-nano"}      # the board refuses a core for another one
 with open(out, "w") as f:
     json.dump(manifest, f, indent=1)
     f.write("\n")
-print(f">> manifest {out}: build {build_id}, periphery {h.hexdigest()[:12]}, git {git}")
+print(f">> manifest {out}: build {build_id}, periphery {h.hexdigest()[:12]}, git {git}, "
+      f"Quartus {quartus.split()[0]}, quartus_pfg {pfg_version.split()[0]}")
 PYMAN
 else
     rm -f "${CORE_RBF}"
