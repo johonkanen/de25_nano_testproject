@@ -203,6 +203,10 @@ FPGA, register 9 just holds what it was given. Details, the register-by-
 register configuration and how to trim the minimum are in
 [docs/de25_nano_fan.md](docs/de25_nano_fan.md).
 
+Without the fan the die stays cool enough: full CPU + DDR load (3.75 W at
+the 5 V input) levels off at 55.75 °C with only the heatsink —
+[docs/de25_nano_thermal.md](docs/de25_nano_thermal.md).
+
 ## HPS and Linux
 
 `de25_nano_uart_top.vhd` instantiates `hps_subsys` (see
