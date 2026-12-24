@@ -1,8 +1,8 @@
 # DE25-Nano thermal tests without the fan
 
-Does the Agilex 3 die get past 80 °C when the fan is off? **No, not with
+Does the Agilex 5 die get past 80 °C when the fan is off? **No, not with
 anything the HPS can do on its own.** With the fan detached and only the
-heatsink, all four A76 cores at 100 % plus continuous DDR traffic draw
+heatsink, all four cores (2× A55, 2× A76) at 100 % plus continuous DDR traffic draw
 1.25 W more than idle at the 5 V input, and the hottest die sensor levels
 off at **55.75 °C**. That leaves about 24 °C to 80 °C.
 
@@ -65,7 +65,7 @@ one degree for every degree the room or enclosure is warmer. Fast
 transceivers or very busy logic can use up 2.4 W, so measure a heavy design
 before relying on this.
 
-The four A76 cores run at a fixed clock: Linux has no CPU frequency scaling
+The four cores run at a fixed clock: Linux has no CPU frequency scaling
 here, so nothing throttles as the die heats.
 
 With the fan connected, the AMC6821's own thermal fail-safe forces it to
